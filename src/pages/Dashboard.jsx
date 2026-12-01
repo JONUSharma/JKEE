@@ -465,6 +465,57 @@ export function OngoingProjectsKpiSection({
                       </span>
                     </div>
                   </div>
+
+                  {/* KPI Block 3: Predictive Completion & Budget Overrun Confidence Intervals (P50 / P80 / P95) */}
+                  {p.forecast && (
+                    <div
+                      className="mt-3 p-3 rounded-xl bg-indigo-50/55 border border-indigo-200/75 space-y-2 text-[11px]"
+                      data-testid={`forecast-kpi-${p.code}`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-indigo-950 uppercase tracking-wider text-[10px]">
+                          Predictive Forecast (80% CI Bound)
+                        </span>
+                        <span className="text-[10px] font-semibold text-slate-600">
+                          On-Time Prob: <b className="text-emerald-700">{p.forecast.on_time_probability_pct}%</b>
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="rounded-lg bg-white p-2 border border-indigo-100">
+                          <div className="text-[10px] text-slate-400">Est. Finish [P50 → P80]</div>
+                          <div className="font-bold text-slate-900 num mt-0.5">
+                            {dmy(p.forecast.p80_completion_date)}
+                          </div>
+                          <div
+                            className={`text-[10px] font-semibold num ${
+                              p.forecast.p80_delay_days > 0 ? "text-amber-700" : "text-emerald-700"
+                            }`}
+                          >
+                            P50 {dmy(p.forecast.p50_completion_date)} (
+                            {p.forecast.p80_delay_days > 0
+                              ? `+${p.forecast.p80_delay_days}d`
+                              : `${p.forecast.p80_delay_days}d`}
+                            )
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-white p-2 border border-indigo-100">
+                          <div className="text-[10px] text-slate-400">P80 Cost (EAC) & Overrun</div>
+                          <div className="font-bold text-slate-900 num mt-0.5">
+                            {crore(p.forecast.p80_eac)}
+                          </div>
+                          <div
+                            className={`text-[10px] font-semibold num ${
+                              p.forecast.p80_overrun_amt > 0 ? "text-rose-600" : "text-emerald-700"
+                            }`}
+                          >
+                            {p.forecast.p80_overrun_amt > 0
+                              ? `+${crore(p.forecast.p80_overrun_amt)} (+${p.forecast.p80_overrun_pct}%)`
+                              : "Within Budget"}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Card Footer: Billing, Margin & Quick Actions */}
@@ -625,6 +676,8 @@ export function OngoingProjectsKpiSection({
                 <th>Budget Health</th>
                 <th className="n">Physical vs Time</th>
                 <th className="n">SPI / CPI</th>
+                <th>Predicted Finish (P80 CI)</th>
+                <th className="n">P80 EAC / Overrun</th>
                 <th>Timeline Status</th>
               </tr>
             </thead>
@@ -668,6 +721,40 @@ export function OngoingProjectsKpiSection({
                     <span>{numf(p.spi ?? 1, 2)}</span>
                     <span className="text-slate-400"> · </span>
                     <span>{numf(p.cpi ?? 1, 2)}</span>
+                  </td>
+                  <td className="text-[11.5px] num">
+                    {p.forecast ? (
+                      <div>
+                        <span className="font-semibold text-slate-900">
+                          {dmy(p.forecast.p80_completion_date)}
+                        </span>
+                        <span
+                          className={`ml-1 text-[10.5px] font-bold ${
+                            p.forecast.p80_delay_days > 0 ? "text-amber-700" : "text-emerald-700"
+                          }`}
+                        >
+                          ({p.forecast.p80_delay_days > 0 ? `+${p.forecast.p80_delay_days}d` : `${p.forecast.p80_delay_days}d`})
+                        </span>
+                      </div>
+                    ) : (
+                      dmy(p.end_date)
+                    )}
+                  </td>
+                  <td className="n text-[11.5px] num">
+                    {p.forecast ? (
+                      <div>
+                        <span className="font-semibold text-slate-900">{crore(p.forecast.p80_eac)}</span>
+                        <span
+                          className={`ml-1 text-[10.5px] font-bold ${
+                            p.forecast.p80_overrun_amt > 0 ? "text-rose-600" : "text-emerald-700"
+                          }`}
+                        >
+                          ({p.forecast.p80_overrun_pct >= 0 ? `+${p.forecast.p80_overrun_pct}%` : `${p.forecast.p80_overrun_pct}%`})
+                        </span>
+                      </div>
+                    ) : (
+                      crore(p.budget_total)
+                    )}
                   </td>
                   <td>
                     <Badge t={TIMELINE_BADGE_TONE[p.timeline_status] || "blue"}>
@@ -792,6 +879,55 @@ export default function Dashboard() {
 
       {/* Unified Command Center Morning Briefing & Exception Digest + Vendor/Client Magic Links */}
       <CommandCenterMorningDigest cid={cid} onReload={() => api.get(`/c/${cid}/dashboard`).then((r) => setD(r.data))} />
+
+      {/* Portfolio Predictive Completion & Overrun Confidence Strip */}
+      {pk.portfolio_p80_eac !== undefined && (
+        <div
+          className="rounded-xl border border-indigo-200 bg-white p-4 flex flex-wrap items-center justify-between gap-3"
+          data-testid="portfolio-predictive-forecast-strip"
+        >
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="rounded bg-indigo-950 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-white">
+                PORTFOLIO MONTE CARLO FORECAST · P50 / P80 / P95 CONFIDENCE INTERVALS
+              </span>
+              <span className="text-xs font-bold text-slate-900">
+                Projected Portfolio Cost at Completion:{" "}
+                <span className="font-mono text-indigo-800">
+                  {crore(pk.portfolio_p50_eac)} (P50) → {crore(pk.portfolio_p80_eac)} (P80 80% CI) →{" "}
+                  {crore(pk.portfolio_p95_eac)} (P95 95% CI)
+                </span>
+              </span>
+            </div>
+            <div className="text-xs text-slate-600 flex flex-wrap items-center gap-4">
+              <span>
+                Allocated 5-Head Budget: <b className="text-slate-900">{crore(pk.portfolio_budget_total)}</b>
+              </span>
+              <span>
+                P80 Portfolio Overrun Exposure:{" "}
+                <b className={(pk.portfolio_p80_overrun_amt || 0) > 0 ? "text-rose-600" : "text-emerald-700"}>
+                  {(pk.portfolio_p80_overrun_amt || 0) > 0
+                    ? `+${crore(pk.portfolio_p80_overrun_amt)}`
+                    : "Within Portfolio Budget"}
+                </b>
+              </span>
+              <span>
+                Avg On-Time Completion Probability:{" "}
+                <b className="text-emerald-700">{pk.avg_on_time_probability_pct}%</b>
+              </span>
+              <span>
+                Avg Overrun Risk Probability:{" "}
+                <b className="text-amber-700">{pk.avg_overrun_probability_pct}%</b>
+              </span>
+            </div>
+          </div>
+          {d.projects?.[0] && (
+            <Btn onClick={() => nav(`/projects/${d.projects[0].id}`)} data-testid="portfolio-open-first-forecast">
+              <TrendingUp className="w-3.5 h-3.5" /> Open Project Predictive Forecast Studio →
+            </Btn>
+          )}
+        </div>
+      )}
 
       {/* Ongoing EPC Projects — Budget Utilization & Timeline Status View */}
       <OngoingProjectsKpiSection

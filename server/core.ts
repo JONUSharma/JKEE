@@ -949,6 +949,553 @@ export interface ProjectKpiSummary {
   spi: number;
   timeline_status: "On Track" | "Ahead" | "Watch" | "Delayed" | "Completed";
   projected_margin_pct: number;
+  forecast?: {
+    p50_completion_date: string;
+    p80_completion_date: string;
+    p95_completion_date: string;
+    p50_delay_days: number;
+    p80_delay_days: number;
+    p95_delay_days: number;
+    on_time_probability_pct: number;
+    p50_eac: number;
+    p80_eac: number;
+    p95_eac: number;
+    p50_overrun_amt: number;
+    p80_overrun_amt: number;
+    p95_overrun_amt: number;
+    p80_overrun_pct: number;
+    overrun_probability_pct: number;
+    daily_velocity_pct: number;
+    required_velocity_pct: number;
+  };
+}
+
+export interface PredictiveSimulationParams {
+  crew_multiplier?: number;
+  commodity_shock_pct?: number;
+  row_resolution_days?: number;
+  iterations?: number;
+  reference_date?: string;
+}
+
+function addDaysToIso(baseIso: string, daysToAdd: number): string {
+  const ms = new Date(baseIso).getTime() + Math.round(daysToAdd) * 86400000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function seededPrng(seedStr: string) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < seedStr.length; i++) {
+    h ^= seedStr.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return function () {
+    h += 0x6d2b79f5;
+    let t = Math.imul(h ^ (h >>> 15), 1 | h);
+    t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export function computeProjectPredictiveForecast(
+  project: Record<string, any>,
+  context: {
+    dprs?: Record<string, any>[];
+    wbs?: Record<string, any>[];
+    hindrances?: Record<string, any>[];
+  } = {},
+  simParams: PredictiveSimulationParams = {}
+) {
+  const refIso = simParams.reference_date || today();
+  const refTime = new Date(refIso).getTime();
+  const bObj = project.budget || {};
+
+  let budget_total = 0;
+  let actual_total = 0;
+  for (const head of HEADS) {
+    const hData = bObj[head] || {};
+    budget_total += num(hData.budget);
+    actual_total += num(hData.actual);
+  }
+  const contract_value = num(project.contract_value);
+  if (budget_total <= 0) budget_total = Math.round(contract_value * 0.86) || 10000000;
+
+  const physical_pct = Math.min(100, Math.max(0, num(project.physical_pct)));
+  const startStr = project.start_date || refIso;
+  const endStr = project.end_date || addDaysToIso(refIso, 180);
+  const startMs = new Date(startStr).getTime();
+  const endMs = new Date(endStr).getTime();
+
+  const total_days = Math.max(30, Math.round((endMs - startMs) / 86400000));
+  const elapsed_days = Math.max(10, Math.round((refTime - startMs) / 86400000));
+  const days_remaining_contract = Math.round((endMs - refTime) / 86400000);
+  const time_elapsed_pct =
+    project.status === "Closed"
+      ? 100
+      : Math.min(100, Math.max(2, Math.round((elapsed_days / total_days) * 1000) / 10));
+
+  const earned_value = Math.round((budget_total * physical_pct) / 100);
+  const planned_value = Math.round((budget_total * time_elapsed_pct) / 100);
+  const effective_ac = actual_total > 0 ? actual_total : Math.round(earned_value * 0.96);
+
+  const spi = planned_value > 0 ? Math.round((earned_value / planned_value) * 100) / 100 : 1.0;
+  const cpi = effective_ac > 0 ? Math.round((earned_value / effective_ac) * 100) / 100 : 1.0;
+
+  // Historical daily velocity (% physical completion per day)
+  const planned_daily_velocity = 100 / total_days;
+  const raw_hist_velocity = physical_pct > 0 ? physical_pct / elapsed_days : planned_daily_velocity * 0.9;
+  const historical_daily_velocity = Math.max(planned_daily_velocity * 0.35, raw_hist_velocity);
+
+  const remaining_pct = Math.max(0, 100 - physical_pct);
+  const required_daily_velocity =
+    days_remaining_contract > 0 ? remaining_pct / days_remaining_contract : remaining_pct;
+
+  // Scenario simulation parameters
+  const crewMultiplier = Math.min(2.0, Math.max(0.5, Number(simParams.crew_multiplier ?? 1.0)));
+  const commodityShockPct = Math.min(30, Math.max(-15, Number(simParams.commodity_shock_pct ?? 0)));
+  const rowResolutionDeltaDays = Math.min(90, Math.max(-45, Number(simParams.row_resolution_days ?? 0)));
+  const iterations = Math.min(2500, Math.max(200, Number(simParams.iterations ?? 1000)));
+
+  const hindrances = context.hindrances || [];
+  const openHindrances = hindrances.filter((h) => h.status !== "Resolved" && h.status !== "Closed");
+  const eotDaysClaimed = hindrances.reduce((s, h) => s + num(h.eot_days_claimed || h.days_lost || 0), 0);
+  const baseHindranceDragDays = openHindrances.length * 6 + rowResolutionDeltaDays;
+
+  // Monte Carlo simulation (1,000 trials) for remaining duration & remaining cost
+  const rand = seededPrng(
+    `${project.id || project.code}:${crewMultiplier}:${commodityShockPct}:${rowResolutionDeltaDays}:${physical_pct}:${actual_total}`
+  );
+
+  const simRemainingDays: number[] = [];
+  const simTotalCosts: number[] = [];
+
+  const baseRemDays =
+    remaining_pct <= 0
+      ? 0
+      : Math.max(5, remaining_pct / (historical_daily_velocity * crewMultiplier) + baseHindranceDragDays);
+
+  // Schedule volatility depends on SPI deviation and active hindrances
+  const schedSigma = Math.max(0.11, (1 - Math.min(1.05, spi)) * 0.45 + 0.14 + openHindrances.length * 0.025);
+  // Cost volatility depends on CPI deviation and commodity shock
+  const costSigma = Math.max(0.06, Math.abs(1 - cpi) * 0.4 + 0.075);
+
+  const remBudgetWork = Math.max(0, budget_total - earned_value);
+  // Composite cost performance index (80% CPI + 20% SPI schedule-burn coupling)
+  const compositeCostIndex = Math.max(0.58, (cpi * 0.82 + spi * 0.18) * (1 + (crewMultiplier - 1) * -0.06));
+  const commodityFactor = 1 + (commodityShockPct / 100) * 0.58; // ~58% material/equipment share in EPC
+
+  for (let i = 0; i < iterations; i++) {
+    // Box-Muller normal sample with slight right-skew (EPC tail delays & cost overruns are right-skewed)
+    const u1 = Math.max(1e-6, rand());
+    const u2 = Math.max(1e-6, rand());
+    const z1 = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+    const z2 = Math.sqrt(-2.0 * Math.log(u1)) * Math.sin(2.0 * Math.PI * u2);
+
+    // Right-skewed multiplier using log-normal transform
+    const durFactor = Math.exp(z1 * schedSigma + (schedSigma * schedSigma) / 2.2);
+    const trialRemDays = remaining_pct <= 0 ? 0 : Math.max(2, Math.round(baseRemDays * durFactor));
+    simRemainingDays.push(trialRemDays);
+
+    // Remaining cost coupled mildly with schedule slippage (standing overheads & equipment)
+    const schedDriftRatio = baseRemDays > 0 ? trialRemDays / baseRemDays : 1;
+    const costNoise = Math.exp(z2 * costSigma + (costSigma * costSigma) / 2.5);
+    const trialEtc =
+      remaining_pct <= 0
+        ? 0
+        : (remBudgetWork / compositeCostIndex) *
+          commodityFactor *
+          (0.84 + 0.16 * schedDriftRatio) *
+          costNoise;
+    simTotalCosts.push(Math.round(effective_ac + trialEtc));
+  }
+
+  simRemainingDays.sort((a, b) => a - b);
+  simTotalCosts.sort((a, b) => a - b);
+
+  const pickPct = (arr: number[], q: number) => arr[Math.min(arr.length - 1, Math.max(0, Math.floor(arr.length * q)))];
+
+  const p10RemDays = pickPct(simRemainingDays, 0.1);
+  const p50RemDays = pickPct(simRemainingDays, 0.5);
+  const p80RemDays = pickPct(simRemainingDays, 0.8);
+  const p95RemDays = pickPct(simRemainingDays, 0.95);
+
+  const p10Date = remaining_pct <= 0 ? endStr : addDaysToIso(refIso, p10RemDays);
+  const p50Date = remaining_pct <= 0 ? endStr : addDaysToIso(refIso, p50RemDays);
+  const p80Date = remaining_pct <= 0 ? endStr : addDaysToIso(refIso, p80RemDays);
+  const p95Date = remaining_pct <= 0 ? endStr : addDaysToIso(refIso, p95RemDays);
+
+  const p10DelayDays = remaining_pct <= 0 ? 0 : p10RemDays - days_remaining_contract;
+  const p50DelayDays = remaining_pct <= 0 ? 0 : p50RemDays - days_remaining_contract;
+  const p80DelayDays = remaining_pct <= 0 ? 0 : p80RemDays - days_remaining_contract;
+  const p95DelayDays = remaining_pct <= 0 ? 0 : p95RemDays - days_remaining_contract;
+
+  const p10Eac = pickPct(simTotalCosts, 0.1);
+  const p50Eac = pickPct(simTotalCosts, 0.5);
+  const p80Eac = pickPct(simTotalCosts, 0.8);
+  const p95Eac = pickPct(simTotalCosts, 0.95);
+
+  const allowedRemDaysWithEot = days_remaining_contract + eotDaysClaimed;
+  const onTimeTrials = simRemainingDays.filter((d) => d <= allowedRemDaysWithEot).length;
+  const on_time_probability_pct =
+    remaining_pct <= 0 ? 100 : Math.min(99, Math.max(4, Math.round((onTimeTrials / iterations) * 100)));
+
+  const overrunTrials = simTotalCosts.filter((c) => c > budget_total).length;
+  const overrun_probability_pct =
+    remaining_pct <= 0
+      ? effective_ac > budget_total
+        ? 100
+        : 0
+      : Math.min(99, Math.max(3, Math.round((overrunTrials / iterations) * 100)));
+
+  // 5-Cost-Head Forecast with P50 / P80 / P95 confidence intervals
+  const head_forecasts = HEADS.map((head) => {
+    const hData = bObj[head] || {};
+    const hBudget = num(hData.budget) || Math.round(budget_total * 0.2);
+    const hActual = num(hData.actual);
+    const hEarned = (hBudget * physical_pct) / 100;
+    const hCpi =
+      hActual > 0 && physical_pct > 5
+        ? Math.min(1.35, Math.max(0.62, Math.round((hEarned / hActual) * 100) / 100))
+        : cpi;
+    const hRemWork = Math.max(0, hBudget - hEarned);
+
+    const headShock =
+      head === "Material"
+        ? 1 + commodityShockPct / 100
+        : head === "Overheads" || head === "Equipment"
+        ? 1 + Math.max(-0.08, (p50DelayDays / Math.max(60, total_days)) * 0.45)
+        : head === "Labour"
+        ? 1 + (crewMultiplier - 1) * 0.12
+        : 1;
+
+    const hP50Etc = remaining_pct <= 0 ? 0 : Math.round((hRemWork / hCpi) * headShock);
+    const hP50Eac = hActual + hP50Etc;
+    const hP80Eac = hActual + Math.round(hP50Etc * (1 + costSigma * 0.85));
+    const hP95Eac = hActual + Math.round(hP50Etc * (1 + costSigma * 1.65));
+
+    const p80Overrun = hP80Eac - hBudget;
+    const p80OverrunPct = hBudget > 0 ? Math.round((p80Overrun / hBudget) * 1000) / 10 : 0;
+
+    const driverMap: Record<string, string> = {
+      Material:
+        commodityShockPct > 0
+          ? `IEEMA PVC Copper/Alu/Steel shock (+${commodityShockPct}%) + transformer/cable PO variance`
+          : "Conductor, tower steel & switchgear ex-works procurement burn vs BOQ allowance",
+      Labour:
+        crewMultiplier > 1
+          ? `Accelerated ${crewMultiplier}x gang deployment & overtime shift premium`
+          : "Tower erection, stringing & civil foundation gang productivity rate",
+      Subcontractor: "Piece-rate civil & erection work-order measurement drift vs 95% ceiling",
+      Equipment: "Hydra crane, stringing tensioner/puller & DG set hire duration sensitivity",
+      Overheads: "Site camp, BG commission, insurance & extended tenure standing establishment",
+    };
+
+    return {
+      head,
+      budget: hBudget,
+      actual: hActual,
+      cpi_head: hCpi,
+      utilization_pct: hBudget > 0 ? Math.round((hActual / hBudget) * 1000) / 10 : 0,
+      p50_eac: hP50Eac,
+      p80_eac: hP80Eac,
+      p95_eac: hP95Eac,
+      p50_overrun: hP50Eac - hBudget,
+      p80_overrun: p80Overrun,
+      p95_overrun: hP95Eac - hBudget,
+      p80_overrun_pct: p80OverrunPct,
+      risk_level: p80OverrunPct > 8 ? "High Overrun Risk" : p80OverrunPct > 0 ? "Moderate Watch" : "Within Budget",
+      driver: driverMap[head] || "Historical burn rate projection",
+    };
+  });
+
+  // Historical + Forward Confidence Interval Fan Chart (6 past periods + Today + 4 future horizons)
+  const fan_chart: Record<string, any>[] = [];
+  const histSteps = 5;
+  for (let i = 0; i <= histSteps; i++) {
+    const ratio = (i + 1) / (histSteps + 1);
+    const ptDate = addDaysToIso(startStr, Math.round(elapsed_days * ratio));
+    const ptPlanned = Math.min(100, Math.round(time_elapsed_pct * ratio * 10) / 10);
+    // Slight realistic S-curve curvature in historical data
+    const curveFactor = Math.pow(ratio, 1.05);
+    const ptActualEv = Math.min(100, Math.round(physical_pct * curveFactor * 10) / 10);
+    const ptActualCostCr = Number(((effective_ac * curveFactor) / 1e7).toFixed(2));
+    const ptBaselineCostCr = Number((((budget_total * ptPlanned) / 100) / 1e7).toFixed(2));
+
+    const isToday = i === histSteps;
+    fan_chart.push({
+      date: isToday ? `${refIso} (Now)` : ptDate,
+      phase: isToday ? "Current" : "Historical",
+      planned_pv: ptPlanned,
+      actual_ev: ptActualEv,
+      p50_ev: isToday ? ptActualEv : null,
+      p80_ev: isToday ? ptActualEv : null,
+      p95_ev: isToday ? ptActualEv : null,
+      ci_ev_range: isToday ? [ptActualEv, ptActualEv] : null,
+      actual_cost_cr: ptActualCostCr,
+      baseline_budget_cr: ptBaselineCostCr,
+      bac_ceiling_cr: Number((budget_total / 1e7).toFixed(2)),
+      p50_cost_cr: isToday ? ptActualCostCr : null,
+      p80_cost_cr: isToday ? ptActualCostCr : null,
+      p95_cost_cr: isToday ? ptActualCostCr : null,
+      ci_cost_range: isToday ? [ptActualCostCr, ptActualCostCr] : null,
+    });
+  }
+
+  const futureSteps = 4;
+  const horizonMaxDays = Math.max(30, p95RemDays);
+  for (let j = 1; j <= futureSteps; j++) {
+    const fRatio = j / futureSteps;
+    const daysOut = Math.round(horizonMaxDays * fRatio);
+    const ptDate = addDaysToIso(refIso, daysOut);
+
+    const plannedAtHorizon = Math.min(
+      100,
+      Math.round((time_elapsed_pct + (daysOut / Math.max(1, total_days)) * 100) * 10) / 10
+    );
+    const p50EvAtHorizon =
+      p50RemDays <= 0
+        ? 100
+        : Math.min(100, Math.round((physical_pct + remaining_pct * Math.min(1, daysOut / p50RemDays)) * 10) / 10);
+    const p80EvAtHorizon =
+      p80RemDays <= 0
+        ? 100
+        : Math.min(100, Math.round((physical_pct + remaining_pct * Math.min(1, daysOut / p80RemDays)) * 10) / 10);
+    const p95EvAtHorizon =
+      p95RemDays <= 0
+        ? 100
+        : Math.min(100, Math.round((physical_pct + remaining_pct * Math.min(1, daysOut / p95RemDays)) * 10) / 10);
+
+    const p50CostAtHorizon = Number(
+      ((effective_ac + (p50Eac - effective_ac) * Math.min(1, daysOut / Math.max(1, p50RemDays))) / 1e7).toFixed(2)
+    );
+    const p80CostAtHorizon = Number(
+      ((effective_ac + (p80Eac - effective_ac) * Math.min(1, daysOut / Math.max(1, p80RemDays))) / 1e7).toFixed(2)
+    );
+    const p95CostAtHorizon = Number(
+      ((effective_ac + (p95Eac - effective_ac) * Math.min(1, daysOut / Math.max(1, p95RemDays))) / 1e7).toFixed(2)
+    );
+
+    fan_chart.push({
+      date: ptDate,
+      phase: "Forecast",
+      planned_pv: plannedAtHorizon,
+      actual_ev: null,
+      p50_ev: p50EvAtHorizon,
+      p80_ev: p80EvAtHorizon,
+      p95_ev: p95EvAtHorizon,
+      ci_ev_range: [p95EvAtHorizon, p50EvAtHorizon],
+      actual_cost_cr: null,
+      baseline_budget_cr: Number((((budget_total * plannedAtHorizon) / 100) / 1e7).toFixed(2)),
+      bac_ceiling_cr: Number((budget_total / 1e7).toFixed(2)),
+      p50_cost_cr: p50CostAtHorizon,
+      p80_cost_cr: p80CostAtHorizon,
+      p95_cost_cr: p95CostAtHorizon,
+      ci_cost_range: [p50CostAtHorizon, p95CostAtHorizon],
+    });
+  }
+
+  // Schedule & WBS Critical-Path Drivers
+  const wbsItems = (context.wbs || []).filter((w) => w.level !== 1 && num(w.qty) > 0);
+  const schedule_drivers = (wbsItems.length > 0
+    ? wbsItems
+    : [
+        {
+          code: "WBS-2.1",
+          name: "Tower Foundation & Stub Setting (Pile / Wet Locations)",
+          qty: 47,
+          done_qty: Math.round((47 * physical_pct) / 100),
+          uom: "Locs",
+          total_float_days: 0,
+          is_critical: true,
+        },
+        {
+          code: "WBS-3.2",
+          name: "Superstructure Tower Erection & Tack Welding",
+          qty: 47,
+          done_qty: Math.round((47 * Math.max(0, physical_pct - 12)) / 100),
+          uom: "Towers",
+          total_float_days: 0,
+          is_critical: true,
+        },
+        {
+          code: "WBS-4.1",
+          name: "ACSR Moose / Zebra Conductor Stringing & Sagging",
+          qty: 12.25,
+          done_qty: Number(((12.25 * Math.max(0, physical_pct - 22)) / 100).toFixed(2)),
+          uom: "CKM",
+          total_float_days: 3,
+          is_critical: false,
+        },
+        {
+          code: "WBS-5.1",
+          name: "Switchyard Bay Equipment Erection, Testing & CEIG Charging",
+          qty: 6,
+          done_qty: Math.round((6 * physical_pct) / 100),
+          uom: "Bays",
+          total_float_days: 0,
+          is_critical: true,
+        },
+      ]
+  )
+    .slice(0, 6)
+    .map((w, idx) => {
+      const q = Math.max(1, num(w.qty));
+      const dq = Math.min(q, num(w.done_qty));
+      const pct = Math.round((dq / q) * 1000) / 10;
+      const isCrit = w.is_critical ?? idx % 2 === 0;
+      const wP50Days = Math.max(0, Math.round((p50RemDays * (100 - pct)) / 100));
+      const wP80Days = Math.max(0, Math.round((p80RemDays * (100 - pct)) / 100));
+      const wP95Days = Math.max(0, Math.round((p95RemDays * (100 - pct)) / 100));
+      return {
+        code: w.code || `WBS-${idx + 1}`,
+        name: w.name || w.description || "EPC Work Package",
+        uom: w.uom || "Nos",
+        qty: q,
+        done_qty: dq,
+        progress_pct: pct,
+        is_critical: Boolean(isCrit),
+        float_days: w.total_float_days ?? (isCrit ? 0 : 4),
+        p50_finish_date: addDaysToIso(refIso, wP50Days),
+        p80_finish_date: addDaysToIso(refIso, wP80Days),
+        p95_finish_date: addDaysToIso(refIso, wP95Days),
+        delay_impact_days: isCrit ? Math.max(0, wP80Days - Math.max(0, days_remaining_contract)) : 0,
+      };
+    });
+
+  // Probability distribution histogram buckets (5 buckets across P10..P95)
+  const minCost = simTotalCosts[0] || budget_total;
+  const maxCost = simTotalCosts[simTotalCosts.length - 1] || budget_total * 1.15;
+  const bucketSpan = Math.max(100000, (maxCost - minCost) / 6);
+  const distribution_buckets = Array.from({ length: 6 }, (_, bIdx) => {
+    const lo = minCost + bIdx * bucketSpan;
+    const hi = lo + bucketSpan;
+    const count = simTotalCosts.filter((c) => c >= lo && (bIdx === 5 ? c <= hi : c < hi)).length;
+    const midCr = Number((((lo + hi) / 2) / 1e7).toFixed(2));
+    const overrunPct = budget_total > 0 ? Math.round(((((lo + hi) / 2 - budget_total) / budget_total) * 1000)) / 10 : 0;
+    return {
+      bucket: `₹${midCr}Cr (${overrunPct >= 0 ? "+" : ""}${overrunPct}%)`,
+      probability_pct: Math.round((count / iterations) * 1000) / 10,
+      is_overrun: (lo + hi) / 2 > budget_total,
+    };
+  });
+
+  // Liquidated Damages (LD) exposure vs FIDIC EOT protection
+  const netUnexcusedDelayP80 = Math.max(0, p80DelayDays - eotDaysClaimed);
+  const ldWeeksP80 = Math.ceil(netUnexcusedDelayP80 / 7);
+  const ldRatePerWeekPct = 0.5; // standard 0.5% per week capped at 10%
+  const ldExposurePctP80 = Math.min(10, Math.round(ldWeeksP80 * ldRatePerWeekPct * 10) / 10);
+  const ldExposureAmtP80 = Math.round((contract_value * ldExposurePctP80) / 100);
+
+  return {
+    project_id: project.id,
+    project_code: project.code,
+    reference_date: refIso,
+    iterations,
+    simulation_params: {
+      crew_multiplier: crewMultiplier,
+      commodity_shock_pct: commodityShockPct,
+      row_resolution_days: rowResolutionDeltaDays,
+    },
+    baseline: {
+      contract_value,
+      budget_at_completion: budget_total,
+      actual_cost: effective_ac,
+      earned_value,
+      planned_value,
+      physical_pct,
+      time_elapsed_pct,
+      spi,
+      cpi,
+      start_date: startStr,
+      contract_end_date: endStr,
+      days_remaining_contract,
+      eot_days_claimed: eotDaysClaimed,
+      historical_daily_velocity_pct: Math.round(historical_daily_velocity * 1000) / 1000,
+      planned_daily_velocity_pct: Math.round(planned_daily_velocity * 1000) / 1000,
+      required_daily_velocity_pct: Math.round(required_daily_velocity * 1000) / 1000,
+    },
+    schedule_forecast: {
+      on_time_probability_pct,
+      intervals: {
+        P10: {
+          label: "P10 (Optimistic · 10% CI)",
+          completion_date: p10Date,
+          remaining_days: p10RemDays,
+          delay_days: p10DelayDays,
+        },
+        P50: {
+          label: "P50 (Most Likely · 50% Median CI)",
+          completion_date: p50Date,
+          remaining_days: p50RemDays,
+          delay_days: p50DelayDays,
+        },
+        P80: {
+          label: "P80 (High Confidence · 80% CI)",
+          completion_date: p80Date,
+          remaining_days: p80RemDays,
+          delay_days: p80DelayDays,
+        },
+        P95: {
+          label: "P95 (Conservative Tail Risk · 95% CI)",
+          completion_date: p95Date,
+          remaining_days: p95RemDays,
+          delay_days: p95DelayDays,
+        },
+      },
+      ld_exposure_p80: {
+        eot_shield_days: eotDaysClaimed,
+        net_unexcused_delay_days: netUnexcusedDelayP80,
+        ld_exposure_pct: ldExposurePctP80,
+        ld_exposure_amt: ldExposureAmtP80,
+      },
+    },
+    cost_forecast: {
+      overrun_probability_pct,
+      within_budget_probability_pct: 100 - overrun_probability_pct,
+      intervals: {
+        P10: {
+          label: "P10 (Optimistic · 10% CI)",
+          eac: p10Eac,
+          etc: Math.max(0, p10Eac - effective_ac),
+          overrun_amt: p10Eac - budget_total,
+          overrun_pct: budget_total > 0 ? Math.round(((p10Eac - budget_total) / budget_total) * 1000) / 10 : 0,
+          projected_margin_pct:
+            contract_value > 0 ? Math.round(((contract_value - p10Eac) / contract_value) * 1000) / 10 : 0,
+        },
+        P50: {
+          label: "P50 (Most Likely · 50% Median CI)",
+          eac: p50Eac,
+          etc: Math.max(0, p50Eac - effective_ac),
+          overrun_amt: p50Eac - budget_total,
+          overrun_pct: budget_total > 0 ? Math.round(((p50Eac - budget_total) / budget_total) * 1000) / 10 : 0,
+          projected_margin_pct:
+            contract_value > 0 ? Math.round(((contract_value - p50Eac) / contract_value) * 1000) / 10 : 0,
+        },
+        P80: {
+          label: "P80 (High Confidence · 80% CI)",
+          eac: p80Eac,
+          etc: Math.max(0, p80Eac - effective_ac),
+          overrun_amt: p80Eac - budget_total,
+          overrun_pct: budget_total > 0 ? Math.round(((p80Eac - budget_total) / budget_total) * 1000) / 10 : 0,
+          projected_margin_pct:
+            contract_value > 0 ? Math.round(((contract_value - p80Eac) / contract_value) * 1000) / 10 : 0,
+        },
+        P95: {
+          label: "P95 (Conservative Tail Risk · 95% CI)",
+          eac: p95Eac,
+          etc: Math.max(0, p95Eac - effective_ac),
+          overrun_amt: p95Eac - budget_total,
+          overrun_pct: budget_total > 0 ? Math.round(((p95Eac - budget_total) / budget_total) * 1000) / 10 : 0,
+          projected_margin_pct:
+            contract_value > 0 ? Math.round(((contract_value - p95Eac) / contract_value) * 1000) / 10 : 0,
+        },
+      },
+    },
+    head_forecasts,
+    schedule_drivers,
+    fan_chart,
+    distribution_buckets,
+  };
 }
 
 export function computeProjectKpiSummary(
@@ -1036,6 +1583,12 @@ export function computeProjectKpiSummary(
       ? Math.round(((contract_value - Math.max(budget_total, actual_total)) / contract_value) * 1000) / 10
       : 0;
 
+  const pred = computeProjectPredictiveForecast(
+    project,
+    {},
+    { reference_date: referenceDateStr, iterations: 400 }
+  );
+
   return {
     id: project.id,
     code: project.code,
@@ -1066,6 +1619,25 @@ export function computeProjectKpiSummary(
     spi,
     timeline_status,
     projected_margin_pct,
+    forecast: {
+      p50_completion_date: pred.schedule_forecast.intervals.P50.completion_date,
+      p80_completion_date: pred.schedule_forecast.intervals.P80.completion_date,
+      p95_completion_date: pred.schedule_forecast.intervals.P95.completion_date,
+      p50_delay_days: pred.schedule_forecast.intervals.P50.delay_days,
+      p80_delay_days: pred.schedule_forecast.intervals.P80.delay_days,
+      p95_delay_days: pred.schedule_forecast.intervals.P95.delay_days,
+      on_time_probability_pct: pred.schedule_forecast.on_time_probability_pct,
+      p50_eac: pred.cost_forecast.intervals.P50.eac,
+      p80_eac: pred.cost_forecast.intervals.P80.eac,
+      p95_eac: pred.cost_forecast.intervals.P95.eac,
+      p50_overrun_amt: pred.cost_forecast.intervals.P50.overrun_amt,
+      p80_overrun_amt: pred.cost_forecast.intervals.P80.overrun_amt,
+      p95_overrun_amt: pred.cost_forecast.intervals.P95.overrun_amt,
+      p80_overrun_pct: pred.cost_forecast.intervals.P80.overrun_pct,
+      overrun_probability_pct: pred.cost_forecast.overrun_probability_pct,
+      daily_velocity_pct: pred.baseline.historical_daily_velocity_pct,
+      required_velocity_pct: pred.baseline.required_daily_velocity_pct,
+    },
   };
 }
 

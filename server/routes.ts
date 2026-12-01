@@ -25,6 +25,7 @@ import {
   buildCompanyLetterheadHtml,
   wrapWithCompanyLetterhead,
   computeProjectKpiSummary,
+  computeProjectPredictiveForecast,
   SOOTHING_THEMES,
   LINE_MILESTONES,
   SUBSTATION_STEPS,
@@ -2428,6 +2429,12 @@ apiRouter.get("/c/:cid/projects/:pid/overview", (req: Request, res: Response) =>
   const co_pending = col(cid, "change_orders").filter((c) => c.project_id === pid && !["Approved", "Rejected"].includes(c.status)).length;
   const hindrances = col(cid, "hindrances").filter((h) => h.project_id === pid);
   const eot_days_total = hindrances.reduce((s, h) => s + num(h.eot_days_claimed || h.days_lost || 0), 0);
+  const pDprs = col(cid, "dprs").filter((d) => d.project_id === pid);
+  const predictive_forecast = computeProjectPredictiveForecast(p, {
+    dprs: pDprs,
+    wbs: wbsList,
+    hindrances,
+  });
 
   res.json({
     project: p,
@@ -2455,12 +2462,122 @@ apiRouter.get("/c/:cid/projects/:pid/overview", (req: Request, res: Response) =>
       critical_wbs_count: criticalCount,
       eot_days_claimed: eot_days_total,
     },
+    predictive_forecast,
     s_curve,
     sites,
     pending_change_orders: co_pending,
     hindrances,
   });
 });
+
+apiRouter.get("/c/:cid/projects/:pid/predictive-forecast", (req: Request, res: Response) => {
+  const { cid, pid } = req.params;
+  const p = col(cid, "projects").find((x) => x.id === pid);
+  if (!p) {
+    res.status(404).json({ detail: "Project not found" });
+    return;
+  }
+  const wbsList = col(cid, "wbs").filter((w) => w.project_id === pid);
+  const hindrances = col(cid, "hindrances").filter((h) => h.project_id === pid);
+  const pDprs = col(cid, "dprs").filter((d) => d.project_id === pid);
+  const forecast = computeProjectPredictiveForecast(
+    p,
+    { dprs: pDprs, wbs: wbsList, hindrances },
+    {
+      crew_multiplier: req.query.crew_multiplier ? Number(req.query.crew_multiplier) : 1.0,
+      commodity_shock_pct: req.query.commodity_shock_pct ? Number(req.query.commodity_shock_pct) : 0,
+      row_resolution_days: req.query.row_resolution_days ? Number(req.query.row_resolution_days) : 0,
+      iterations: req.query.iterations ? Number(req.query.iterations) : 1000,
+    }
+  );
+  res.json({
+    ...forecast,
+    mitigation_log: p.forecast_mitigations || [],
+  });
+});
+
+apiRouter.post("/c/:cid/projects/:pid/predictive-forecast/simulate", (req: Request, res: Response) => {
+  const { cid, pid } = req.params;
+  const p = col(cid, "projects").find((x) => x.id === pid);
+  if (!p) {
+    res.status(404).json({ detail: "Project not found" });
+    return;
+  }
+  const wbsList = col(cid, "wbs").filter((w) => w.project_id === pid);
+  const hindrances = col(cid, "hindrances").filter((h) => h.project_id === pid);
+  const pDprs = col(cid, "dprs").filter((d) => d.project_id === pid);
+  const forecast = computeProjectPredictiveForecast(
+    p,
+    { dprs: pDprs, wbs: wbsList, hindrances },
+    {
+      crew_multiplier: req.body?.crew_multiplier ?? 1.0,
+      commodity_shock_pct: req.body?.commodity_shock_pct ?? 0,
+      row_resolution_days: req.body?.row_resolution_days ?? 0,
+      iterations: req.body?.iterations ?? 1000,
+    }
+  );
+  res.json({
+    ...forecast,
+    mitigation_log: p.forecast_mitigations || [],
+  });
+});
+
+apiRouter.post("/c/:cid/projects/:pid/predictive-forecast/apply-mitigation", (req: Request, res: Response) => {
+  const { cid, pid } = req.params;
+  const user = getCurrentUser(req);
+  const p = col(cid, "projects").find((x) => x.id === pid);
+  if (!p) {
+    res.status(404).json({ detail: "Project not found" });
+    return;
+  }
+  const {
+    strategy = "Deploy Additional Gang & Lock PVC Escalation Claim",
+    confidence_level = "P80",
+    crew_multiplier = 1.2,
+    commodity_shock_pct = 0,
+    row_resolution_days = -10,
+  } = req.body || {};
+
+  if (!Array.isArray(p.forecast_mitigations)) p.forecast_mitigations = [];
+  const entry = {
+    id: uid(),
+    strategy,
+    confidence_level,
+    crew_multiplier,
+    commodity_shock_pct,
+    row_resolution_days,
+    applied_by: user.name,
+    applied_at: now(),
+  };
+  p.forecast_mitigations.unshift(entry);
+
+  // Also create an actionable task in project tasks so field teams execute the recovery directive
+  col(cid, "tasks").unshift({
+    id: uid(),
+    number: nextNumber(cid, "TSK", p.state),
+    project_id: pid,
+    title: `[Predictive Forecast ${confidence_level} Recovery] ${strategy}`,
+    assignee: p.pm_name || "Project Manager",
+    due_date: today(),
+    priority: "High",
+    status: "In Progress",
+    notes: `Monte Carlo ${confidence_level} recovery directive: Crew multiplier ${crewMultiplierLabel(crew_multiplier)}, ROW delta ${row_resolution_days}d, PVC shock ${commodity_shock_pct}%.`,
+    created_at: now(),
+  });
+
+  addAudit(cid, user, "apply_predictive_forecast_mitigation", "projects", pid, {}, entry, strategy);
+  persistDb();
+  res.json({
+    ok: true,
+    entry,
+    mitigation_log: p.forecast_mitigations,
+    message: `Applied ${confidence_level} predictive recovery directive & created high-priority execution task.`,
+  });
+});
+
+function crewMultiplierLabel(m: number): string {
+  return `${Number(m || 1).toFixed(2)}x`;
+}
 
 apiRouter.put("/c/:cid/projects/:pid/governance", (req: Request, res: Response) => {
   const { cid, pid } = req.params;
@@ -4909,6 +5026,23 @@ apiRouter.get("/c/:cid/dashboard", (req: Request, res: Response) => {
     };
   });
 
+  const portfolio_p50_eac = ongoingCards.reduce((s, p) => s + num(p.forecast?.p50_eac || p.budget_total), 0);
+  const portfolio_p80_eac = ongoingCards.reduce((s, p) => s + num(p.forecast?.p80_eac || p.budget_total), 0);
+  const portfolio_p95_eac = ongoingCards.reduce((s, p) => s + num(p.forecast?.p95_eac || p.budget_total), 0);
+  const portfolio_p80_overrun_amt = portfolio_p80_eac - portfolio_budget_total;
+  const avg_on_time_probability_pct =
+    ongoingCards.length > 0
+      ? Math.round(
+          ongoingCards.reduce((s, p) => s + num(p.forecast?.on_time_probability_pct ?? 75), 0) / ongoingCards.length
+        )
+      : 100;
+  const avg_overrun_probability_pct =
+    ongoingCards.length > 0
+      ? Math.round(
+          ongoingCards.reduce((s, p) => s + num(p.forecast?.overrun_probability_pct ?? 25), 0) / ongoingCards.length
+        )
+      : 0;
+
   const pending_approvals = db.approvals.filter((a) => a.company_id === cid && a.status === "Pending").length;
   res.json({
     order_book,
@@ -4937,6 +5071,12 @@ apiRouter.get("/c/:cid/dashboard", (req: Request, res: Response) => {
       avg_cpi,
       timeline_counts,
       head_portfolio,
+      portfolio_p50_eac,
+      portfolio_p80_eac,
+      portfolio_p95_eac,
+      portfolio_p80_overrun_amt,
+      avg_on_time_probability_pct,
+      avg_overrun_probability_pct,
     },
   });
 });

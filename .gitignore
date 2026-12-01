@@ -25,11 +25,10 @@ node_modules/
 next-env.d.ts
 *.tsbuildinfo
 
-# Production builds
+# Production builds (keep dist/ tracked so shared app artifacts include pre-built static bundle)
 /build
-dist/
-dist
 .erp_store.json
+public/assets/aistudio/
 
 # Environment files (comprehensive coverage)
 

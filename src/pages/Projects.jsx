@@ -16,6 +16,7 @@ import * as I from "lucide-react";
 
 import { OngoingProjectsKpiSection } from "@/pages/Dashboard";
 import PictorialTracker from "@/components/PictorialTracker";
+import PredictiveForecastPanel from "@/components/PredictiveForecastPanel";
 
 export function Projects() {
   const nav = useNavigate();
@@ -1043,6 +1044,7 @@ export function ProjectDetail() {
           {[
             ["pictorial", "Pictorial Visual Tracker"],
             ["overview", "Overview"],
+            ["forecast", "Predictive Forecast (CI)"],
             ["tasks", "Project Tasks"],
             ["wbs", "WBS & Gantt"],
             ["dprs", "DPRs (Daily Progress)"],
@@ -1058,6 +1060,14 @@ export function ProjectDetail() {
             ["closure", "Closure Gate"],
           ].map(([v, l]) => <TabsTrigger key={v} value={v} data-testid={`project-tab-${v}`}>{l}</TabsTrigger>)}
         </TabsList>
+        <TabsContent value="forecast" className="space-y-4">
+          <PredictiveForecastPanel
+            cid={cid}
+            pid={id}
+            initialForecast={d.predictive_forecast}
+            onMitigationApplied={() => setK((v) => v + 1)}
+          />
+        </TabsContent>
         <TabsContent value="pictorial" className="space-y-4">
           <PictorialTracker
             cid={cid}
@@ -1214,6 +1224,66 @@ export function ProjectDetail() {
                   </div>
                   <div className="text-[10px] text-rose-700">FIDIC 20.1 Notice Bar: 28d</div>
                 </div>
+              </div>
+            )}
+
+            {/* Predictive Completion & Budget Overrun Confidence Interval Summary Strip */}
+            {d.predictive_forecast && (
+              <div
+                className="rounded-xl border border-indigo-200 bg-gradient-to-r from-indigo-50/90 via-white to-amber-50/60 p-3.5 flex flex-wrap items-center justify-between gap-3"
+                data-testid="overview-predictive-forecast-strip"
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="rounded bg-indigo-900 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-white">
+                      MONTE CARLO PREDICTIVE FORECAST (P50 / P80 / P95 CI)
+                    </span>
+                    <span className="text-xs font-bold text-slate-900">
+                      Completion Confidence Interval:{" "}
+                      <span className="font-mono text-indigo-800">
+                        {dmy(d.predictive_forecast.schedule_forecast?.intervals?.P50?.completion_date)} (P50) →{" "}
+                        {dmy(d.predictive_forecast.schedule_forecast?.intervals?.P80?.completion_date)} (P80) →{" "}
+                        {dmy(d.predictive_forecast.schedule_forecast?.intervals?.P95?.completion_date)} (P95)
+                      </span>
+                    </span>
+                  </div>
+                  <div className="text-xs text-slate-600 flex flex-wrap items-center gap-4">
+                    <span>
+                      On-Time Prob:{" "}
+                      <b className="text-emerald-700">
+                        {d.predictive_forecast.schedule_forecast?.on_time_probability_pct}%
+                      </b>
+                    </span>
+                    <span>
+                      P80 Cost (80% CI):{" "}
+                      <b className="text-slate-900">
+                        {crore(d.predictive_forecast.cost_forecast?.intervals?.P80?.eac)}
+                      </b>{" "}
+                      (
+                      <b
+                        className={
+                          (d.predictive_forecast.cost_forecast?.intervals?.P80?.overrun_amt || 0) > 0
+                            ? "text-rose-600"
+                            : "text-emerald-700"
+                        }
+                      >
+                        {(d.predictive_forecast.cost_forecast?.intervals?.P80?.overrun_amt || 0) > 0
+                          ? `+${crore(d.predictive_forecast.cost_forecast?.intervals?.P80?.overrun_amt)} / +${d.predictive_forecast.cost_forecast?.intervals?.P80?.overrun_pct}% Overrun`
+                          : "Within Budget"}
+                      </b>
+                      )
+                    </span>
+                    <span>
+                      P95 Tail EAC:{" "}
+                      <b className="text-rose-800">
+                        {crore(d.predictive_forecast.cost_forecast?.intervals?.P95?.eac)}
+                      </b>
+                    </span>
+                  </div>
+                </div>
+                <Btn onClick={() => setProjTab("forecast")} data-testid="overview-open-forecast-btn">
+                  <I.TrendingUp className="w-3.5 h-3.5 mr-1" /> Open Monte Carlo Forecast Studio →
+                </Btn>
               </div>
             )}
           </div>
