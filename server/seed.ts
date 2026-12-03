@@ -1651,6 +1651,23 @@ function makeEquipmentRecord(
   };
 }
 
+function inferCivilArchetypeServer(code: string, name: string, category: string): string {
+  const text = `${code} ${name} ${category}`.toLowerCase();
+  if (text.includes("building") || text.includes("control room") || text.includes("gis") || text.includes("admin") || text.includes("camp") || text.includes("quarters") || text.includes("house") || text.includes("colony")) {
+    if (text.includes("fire") || text.includes("water tank") || text.includes("hydrant") || text.includes("deluge")) return "fire_water";
+    return "building";
+  }
+  if (text.includes("ict") || text.includes("transformer") || text.includes("reactor") || text.includes("baffle") || text.includes("oil pit")) return "transformer_foundation";
+  if (text.includes("gantry") || text.includes("plinth") || text.includes("switchyard foundation") || text.includes("equipment foundation")) return "equipment_foundation";
+  if (text.includes("trench") || text.includes("duct")) return "cable_trench";
+  if (text.includes("road") || text.includes("drain") || text.includes("culvert") || text.includes("harvesting") || text.includes("track")) return "road_drainage";
+  if (text.includes("boundary") || text.includes("compound") || text.includes("fencing") || text.includes("grading") || text.includes("surfacing")) return "boundary_wall";
+  if (text.includes("earth") || text.includes("mat") || text.includes("riser")) return "earthing_grid";
+  if (text.includes("fire") || text.includes("hydrant") || text.includes("water")) return "fire_water";
+  if (text.includes("solar") || text.includes("dg") || text.includes("lighting") || text.includes("mast") || text.includes("battery") || text.includes("sas") || text.includes("aux")) return "solar_aux";
+  return "equipment_foundation";
+}
+
 function makeChevronPackage(
   id: string,
   code: string,
@@ -1670,6 +1687,8 @@ function makeChevronPackage(
     code,
     name,
     category,
+    civil_archetype: extra.civil_archetype || inferCivilArchetypeServer(code, name, category),
+    specs: extra.specs || "",
     budget_cr: extra.budget_cr || 0,
     hold_reason: extra.hold_reason || "",
     owner: extra.owner || "Civil & Systems Team",
@@ -2093,14 +2112,15 @@ export function buildOptclBaisingaVisualTracker(projectId: string, prefix = "JKE
         id: "sh_optcl_sub",
         type: "substation",
         title: "400/220kV GSS Baisinga (2×500MVA) & Balasore 2×220kV Bay Extension",
-        subtitle: "PO 4200002251/A & B · 2×500MVA ICTs + 2×125MVAr Bus Reactors + 2×80MVAr Line Reactors + IEC 61850 SAS",
+        subtitle: "PO 4200002251/A & B · 2×500MVA ICTs + 2×125MVAr Bus Reactors + 2×80MVAr Line Reactors + Associated Substation Civil & Buildings",
         voltage: "400/220kV",
         bays,
+        civil_packages: civilPackages.map((cp) => ({ ...cp })),
       },
       {
         id: "sh_optcl_civil",
         type: "civil",
-        title: "400/220kV GSS Baisinga — Civil & Common Systems (6-Step Chevron Tracker)",
+        title: "400/220kV GSS Baisinga — Civil Buildings, Foundations & Infrastructure (Pictorial C1–C6 Tracker)",
         subtitle: "PO 4200002251/B Civil-Substation (₹47.33 Cr) + Civil-Transformer (₹2.91 Cr) + Civil-Bay-Ext (₹2.93 Cr)",
         packages: civilPackages,
       },
@@ -2260,42 +2280,55 @@ export function createVisualSheetFromConfig(rawConfig: Record<string, any>) {
         ? config.bay_names.split(",").map((s: string) => s.trim()).filter(Boolean)
         : ["Feeder Bay-1", "Transformer Bay-1", "Bus Coupler Bay", "Feeder Bay-2"];
     const voltage = config.voltage || (isSsp ? "25kV AC OHE" : isTss ? "132/25kV AC" : "132/33kV");
-    const bays = bayNames.map((bName, idx) => ({
-      id: `bay_${uid()}`,
-      code: isSsp ? `SSP-0${idx + 1}` : isTss ? `TSS-0${idx + 1}` : `BAY-0${idx + 1}`,
-      name: bName,
-      voltage,
-      equipment: isSsp
-        ? [
-            makeEquipmentRecord(`eq_${uid()}`, { type: "LA", tag: `SSP${idx + 1}-LA`, name: "25kV 10kA Gapless Surge Arrester", statuses: { S1: "completed", S2: "completed", S3: "completed", S4: "completed" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "PT", tag: `SSP${idx + 1}-PT`, name: "25kV Potential Transformer (Line Indication)", statuses: { S1: "completed", S2: "completed", S3: "completed" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "ISO", tag: `SSP${idx + 1}-89`, name: "25kV Double-Pole Manual/Motorised Isolator", statuses: { S1: "completed", S2: "completed", S3: "in_progress" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "CB", tag: `SSP${idx + 1}-BM`, name: "25kV Outdoor Vacuum Interrupter (Bridging / Paralleling BM)", statuses: { S1: "completed", S2: "completed", S3: "completed", S4: "in_progress" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "CT", tag: `SSP${idx + 1}-CT`, name: "25kV Protection & Metering CT", statuses: { S1: "completed", S2: "completed" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "ICT", tag: `SSP${idx + 1}-AT`, name: "25kV/230V 10kVA Auxiliary Supply Transformer", statuses: { S1: "completed", S2: "completed", S3: "in_progress" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "MK", tag: `SSP${idx + 1}-MK`, name: "Outdoor Marshalling & Battery Charger Kiosk", statuses: { S1: "completed", S2: "in_progress" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "CRP", tag: `SSP${idx + 1}-RTU`, name: "SCADA Remote Terminal Unit (RTU) & Telecontrol Panel", statuses: { S1: "na", S2: "na", S3: "completed", S4: "in_progress" } }),
-          ]
-        : [
-            makeEquipmentRecord(`eq_${uid()}`, { type: "LA", tag: `B${idx + 1}-LA`, name: "Surge Arrester (3 Nos)", statuses: { S1: "completed", S2: "completed", S3: "completed" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "CVT", tag: `B${idx + 1}-CVT`, name: "Capacitive Voltage Transformer", statuses: { S1: "completed", S2: "completed" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "ISO", tag: `B${idx + 1}-89`, name: "Motorised Isolator w/ Earth Switch", statuses: { S1: "completed", S2: "in_progress" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "CB", tag: `B${idx + 1}-52`, name: "SF6 / Vacuum Circuit Breaker", statuses: { S1: "completed", S3: "completed" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "CT", tag: `B${idx + 1}-CT`, name: "Current Transformer (3 Nos)", statuses: { S1: "completed" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "ICT", tag: `B${idx + 1}-TR`, name: isTss ? "21.6/30.24 MVA 132/25kV Traction Power Transformer" : "Power / Auto Transformer", statuses: { S1: "completed", S2: "na", S3: "in_progress" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "MK", tag: `B${idx + 1}-MK`, name: "Outdoor Bay Marshalling Kiosk", statuses: { S1: "completed" } }),
-            makeEquipmentRecord(`eq_${uid()}`, { type: "CRP", tag: `B${idx + 1}-CRP`, name: isTss ? "Traction Protection, RPC & SCADA RTU Panel" : "Control, Relay & SAS BCU Panel", statuses: { S1: "na", S2: "na", S3: "completed" } }),
-          ],
-    }));
+    const bays = Array.isArray(config.bays) && config.bays.length > 0
+      ? config.bays
+      : bayNames.map((bName, idx) => ({
+          id: `bay_${uid()}`,
+          code: isSsp ? `SSP-0${idx + 1}` : isTss ? `TSS-0${idx + 1}` : `BAY-0${idx + 1}`,
+          name: bName,
+          voltage,
+          equipment: isSsp
+            ? [
+                makeEquipmentRecord(`eq_${uid()}`, { type: "LA", tag: `SSP${idx + 1}-LA`, name: "25kV 10kA Gapless Surge Arrester", statuses: { S1: "completed", S2: "completed", S3: "completed", S4: "completed" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "PT", tag: `SSP${idx + 1}-PT`, name: "25kV Potential Transformer (Line Indication)", statuses: { S1: "completed", S2: "completed", S3: "completed" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "ISO", tag: `SSP${idx + 1}-89`, name: "25kV Double-Pole Manual/Motorised Isolator", statuses: { S1: "completed", S2: "completed", S3: "in_progress" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "CB", tag: `SSP${idx + 1}-BM`, name: "25kV Outdoor Vacuum Interrupter (Bridging / Paralleling BM)", statuses: { S1: "completed", S2: "completed", S3: "completed", S4: "in_progress" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "CT", tag: `SSP${idx + 1}-CT`, name: "25kV Protection & Metering CT", statuses: { S1: "completed", S2: "completed" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "ICT", tag: `SSP${idx + 1}-AT`, name: "25kV/230V 10kVA Auxiliary Supply Transformer", statuses: { S1: "completed", S2: "completed", S3: "in_progress" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "MK", tag: `SSP${idx + 1}-MK`, name: "Outdoor Marshalling & Battery Charger Kiosk", statuses: { S1: "completed", S2: "in_progress" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "CRP", tag: `SSP${idx + 1}-RTU`, name: "SCADA Remote Terminal Unit (RTU) & Telecontrol Panel", statuses: { S1: "na", S2: "na", S3: "completed", S4: "in_progress" } }),
+              ]
+            : [
+                makeEquipmentRecord(`eq_${uid()}`, { type: "LA", tag: `B${idx + 1}-LA`, name: "Surge Arrester (3 Nos)", statuses: { S1: "completed", S2: "completed", S3: "completed" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "CVT", tag: `B${idx + 1}-CVT`, name: "Capacitive Voltage Transformer", statuses: { S1: "completed", S2: "completed" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "ISO", tag: `B${idx + 1}-89`, name: "Motorised Isolator w/ Earth Switch", statuses: { S1: "completed", S2: "in_progress" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "CB", tag: `B${idx + 1}-52`, name: "SF6 / Vacuum Circuit Breaker", statuses: { S1: "completed", S3: "completed" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "CT", tag: `B${idx + 1}-CT`, name: "Current Transformer (3 Nos)", statuses: { S1: "completed" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "ICT", tag: `B${idx + 1}-TR`, name: isTss ? "21.6/30.24 MVA 132/25kV Traction Power Transformer" : "Power / Auto Transformer", statuses: { S1: "completed", S2: "na", S3: "in_progress" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "MK", tag: `B${idx + 1}-MK`, name: "Outdoor Bay Marshalling Kiosk", statuses: { S1: "completed" } }),
+                makeEquipmentRecord(`eq_${uid()}`, { type: "CRP", tag: `B${idx + 1}-CRP`, name: isTss ? "Traction Protection, RPC & SCADA RTU Panel" : "Control, Relay & SAS BCU Panel", statuses: { S1: "na", S2: "na", S3: "completed" } }),
+              ],
+        }));
+
+    const defaultSubCivil = [
+      makeChevronPackage(`scw_${uid()}`, "SS-BLD-01", "Main Control Room & Relay Building (G+1 RCC Framed)", "Buildings", CIVIL_CHEVRON_STEPS, { C1: "completed", C2: "completed", C3: "completed", C4: "in_progress" }, { civil_archetype: "building", budget_cr: 3.85, specs: "1,450 Sqm · RCC Framed + Cable Basement" }),
+      makeChevronPackage(`scw_${uid()}`, "SS-FND-01", "Power Transformer / ICT Raft Foundations, Fire Wall & Burnt Oil Pit", "Transformer Civil", CIVIL_CHEVRON_STEPS, { C1: "completed", C2: "completed", C3: "completed", C4: "completed", C5: "in_progress" }, { civil_archetype: "transformer_foundation", budget_cr: 2.1, specs: "M30 RCC Raft + Rail Track + 7.5m Baffle Wall" }),
+      makeChevronPackage(`scw_${uid()}`, "SS-FND-02", "Switchyard Gantry Tower & Equipment Plinth Foundations", "Switchyard Foundations", CIVIL_CHEVRON_STEPS, { C1: "completed", C2: "completed", C3: "completed", C4: "in_progress" }, { civil_archetype: "equipment_foundation", budget_cr: 4.5, specs: "M25/M30 RCC Chimney & Pedestals" }),
+      makeChevronPackage(`scw_${uid()}`, "SS-TRN-01", "RCC Cable Trenches with Precast Covers & Road Culverts", "Cable Trenches", CIVIL_CHEVRON_STEPS, { C1: "completed", C2: "completed", C3: "in_progress" }, { civil_archetype: "cable_trench", budget_cr: 1.95, specs: "3,400 RM · 3-Tier GI Cable Trays" }),
+      makeChevronPackage(`scw_${uid()}`, "SS-BND-01", "Compound Boundary Wall, Security Gate & Yard Surfacing", "Boundary & Security", CIVIL_CHEVRON_STEPS, { C1: "completed", C2: "completed", C3: "completed", C4: "completed", C5: "completed" }, { civil_archetype: "boundary_wall", budget_cr: 1.8, specs: "950 RM · 2.4m Brick/Precast + Concertina" }),
+      makeChevronPackage(`scw_${uid()}`, "SS-ERT-01", "Main MS Rod Earth Mat Grid & Treated Bentonite Earth Pits", "Earthing System", CIVIL_CHEVRON_STEPS, { C1: "completed", C2: "completed", C3: "completed", C4: "in_progress" }, { civil_archetype: "earthing_grid", budget_cr: 2.4, specs: "40mm MS Rod · R_grid < 0.5 Ω" }),
+    ];
+
     return {
       id: sheetId,
       type: "substation",
       component_key: config.component_key || "grid_substation_bays",
       short_tab: config.short_tab || (isSsp ? "SSP / SP" : isTss ? "TSS" : "Grid Substation"),
-      title: config.title || `${voltage} Substation Bay-Wise Equipment Tracker`,
-      subtitle: config.subtitle || `${bays.length} Switchyard Bays · S1–S10 Pictorial Equipment Matrix`,
+      title: config.title || `${voltage} Substation Bay-Wise Equipment & Civil Tracker`,
+      subtitle: config.subtitle || `${bays.length} Switchyard Bays (S1–S10) + Associated Substation Buildings & Civil Foundations (C1–C6)`,
       voltage,
       bays,
+      civil_packages: Array.isArray(config.civil_packages) ? config.civil_packages : defaultSubCivil,
     };
   }
 

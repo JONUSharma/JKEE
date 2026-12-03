@@ -3143,6 +3143,82 @@ function applyVisualElementMutation(
         updatedCount++;
       }
     }
+
+    // Also allow mutating Substation-associated civil_packages (C1..C6) directly from the Substation sheet
+    if (Array.isArray(sheet.civil_packages)) {
+      for (const pkg of sheet.civil_packages) {
+        if (pkg.id !== mutation.item_id) continue;
+        if (!pkg.steps) pkg.steps = {};
+        if (mutation.hold_reason !== undefined) pkg.hold_reason = mutation.hold_reason;
+        if (mutation.owner !== undefined) pkg.owner = mutation.owner;
+        if (dprRef) pkg.dpr_ref = dprRef;
+
+        const stepKey = mutation.step_key;
+        const tplIdx = CIVIL_CHEVRON_STEPS.findIndex((s) => s.key === stepKey);
+        const tpl = tplIdx >= 0 ? CIVIL_CHEVRON_STEPS[tplIdx] : undefined;
+        if (stepKey && tpl) {
+          const existing =
+            typeof pkg.steps[stepKey] === "object" && pkg.steps[stepKey]
+              ? pkg.steps[stepKey]
+              : makeStepRecord("not_started", tpl);
+          let nextStatus: VisualStatus = (mutation.status as VisualStatus) || existing.status || "not_started";
+          let nextSubtasks = { ...(existing.subtasks || {}) };
+          if (mutation.subtasks && typeof mutation.subtasks === "object") {
+            nextSubtasks = { ...nextSubtasks, ...mutation.subtasks };
+            if (!mutation.status) {
+              nextStatus = deriveStepStatusFromSubtasks(nextSubtasks, tpl.subtasks, existing.status);
+            }
+          } else if (mutation.status) {
+            const fresh = makeStepRecord(nextStatus, tpl);
+            nextSubtasks = fresh.subtasks;
+          }
+          if (autoCascade && nextStatus === "completed" && tplIdx > 0) {
+            for (let i = 0; i < tplIdx; i++) {
+              const preTpl = CIVIL_CHEVRON_STEPS[i];
+              const preEntry = pkg.steps[preTpl.key];
+              const preStatus = typeof preEntry === "string" ? preEntry : preEntry?.status || "not_started";
+              if (preStatus !== "completed" && preStatus !== "na") {
+                pkg.steps[preTpl.key] = {
+                  ...makeStepRecord("completed", preTpl),
+                  dpr_ref: dprRef || mutation.dpr_ref || preEntry?.dpr_ref || "",
+                  updated_at: today(),
+                };
+              }
+            }
+            if (pkg.hold_reason && mutation.hold_reason === undefined) {
+              pkg.hold_reason = "";
+            }
+          }
+          pkg.steps[stepKey] = {
+            ...existing,
+            status: nextStatus,
+            subtasks: nextSubtasks,
+            qa_signed: mutation.qa_signed !== undefined ? Boolean(mutation.qa_signed) : nextStatus === "completed",
+            afc_status: mutation.afc_status !== undefined ? mutation.afc_status : existing.afc_status || "AFC - Approved For Construction",
+            afc_drawing_no: mutation.afc_drawing_no !== undefined ? mutation.afc_drawing_no : existing.afc_drawing_no || `DRG-CIV-${pkg.code || "PKG"}-AFC-R1`,
+            itp_witnessed_by: mutation.itp_witnessed_by !== undefined ? mutation.itp_witnessed_by : existing.itp_witnessed_by || (nextStatus === "completed" ? "Client Civil QA Witnessed" : ""),
+            test_reading: mutation.test_reading !== undefined ? mutation.test_reading : existing.test_reading || "",
+            remarks: mutation.remarks !== undefined ? mutation.remarks : existing.remarks || "",
+            dpr_ref: dprRef || mutation.dpr_ref || existing.dpr_ref || "",
+            updated_at: today(),
+          };
+
+          // Cross-sync to any Civil sheet package with the same id or code
+          for (const otherSheet of tracker.sheets || []) {
+            if (otherSheet.type === "civil" && Array.isArray(otherSheet.packages)) {
+              for (const cPkg of otherSheet.packages) {
+                if (cPkg.id === pkg.id || (cPkg.code && cPkg.code === pkg.code)) {
+                  cPkg.steps = JSON.parse(JSON.stringify(pkg.steps));
+                  cPkg.hold_reason = pkg.hold_reason;
+                  cPkg.owner = pkg.owner;
+                }
+              }
+            }
+          }
+        }
+        updatedCount++;
+      }
+    }
   } else {
     // Civil or O&M 6-step Chevron Package
     const tplList = Array.isArray(sheet.step_templates) && sheet.step_templates.length > 0
@@ -3210,6 +3286,21 @@ function applyVisualElementMutation(
           dpr_ref: dprRef || mutation.dpr_ref || existing.dpr_ref || "",
           updated_at: today(),
         };
+
+        // Cross-sync to any Substation sheet civil_packages with the same id or code
+        if (sheet.type === "civil") {
+          for (const otherSheet of tracker.sheets || []) {
+            if (otherSheet.type === "substation" && Array.isArray(otherSheet.civil_packages)) {
+              for (const sPkg of otherSheet.civil_packages) {
+                if (sPkg.id === pkg.id || (sPkg.code && sPkg.code === pkg.code)) {
+                  sPkg.steps = JSON.parse(JSON.stringify(pkg.steps));
+                  sPkg.hold_reason = pkg.hold_reason;
+                  sPkg.owner = pkg.owner;
+                }
+              }
+            }
+          }
+        }
       }
       updatedCount++;
     }
@@ -3764,6 +3855,445 @@ apiRouter.delete("/c/:cid/projects/:pid/visual-tracker/sheets/:sheetId", (req: R
     tracker: { ...tracker, sheets: summary.sheets },
     summary,
     pipeline_stats,
+  });
+});
+
+// Helper to construct a step dictionary for equipment or civil package
+function buildInitializedSteps(
+  templates: Array<{ key: string; subtasks?: Array<{ key: string; weight?: number }> }>,
+  statuses: Record<string, VisualStatus> = {},
+  naKeys: string[] = []
+) {
+  const steps: Record<string, any> = {};
+  for (const tpl of templates) {
+    const st: VisualStatus = naKeys.includes(tpl.key) ? "na" : statuses[tpl.key] || "not_started";
+    steps[tpl.key] = makeStepRecord(st, tpl as any);
+  }
+  return steps;
+}
+
+// Bay template catalog for rapid Substation Bay & Equipment generation
+const SUBSTATION_BAY_TEMPLATES: Record<string, Array<{ type: string; suffix: string; name: string; na?: string[] }>> = {
+  ict_bay: [
+    { type: "LA", suffix: "LA", name: "Gapless Metal Oxide Surge Arrester (3 Nos)" },
+    { type: "CVT", suffix: "CVT", name: "Capacitive Voltage Transformer (3 Nos)" },
+    { type: "ISO", suffix: "89A/B", name: "Motorised Horizontal Center-Break Isolator w/ Earth Switch" },
+    { type: "CB", suffix: "52", name: "SF6 Live/Dead-Tank Circuit Breaker w/ PIR & CSD" },
+    { type: "CT", suffix: "CT", name: "5-Core Protection & Metering Current Transformer (3 Nos)" },
+    { type: "ICT", suffix: "ICT", name: "Auto / Power Transformer w/ OLTC, Cooler Bank & NIFPES", na: ["S2"] },
+    { type: "BPI", suffix: "BPI", name: "Bus Post Insulator & Twin/Quad ACSR Busbar String" },
+    { type: "MK", suffix: "MK", name: "IP55 Outdoor Stainless Steel Bay Marshalling Kiosk" },
+    { type: "CRP", suffix: "CRP/SAS", name: "IEC 61850 Transformer Differential & BCU Relay Panel", na: ["S1", "S2", "S5"] },
+  ],
+  feeder_bay: [
+    { type: "LA", suffix: "LA", name: "Station Class Surge Arrester (3 Nos)" },
+    { type: "WT", suffix: "WT", name: "1.0mH PLCC Line Wave Trap (B+N Phase)" },
+    { type: "CVT", suffix: "CVT", name: "Capacitive Voltage Transformer w/ Carrier Terminal" },
+    { type: "ISO", suffix: "89L", name: "Motorised Line & Bus Isolators w/ Double Earth Switch" },
+    { type: "CB", suffix: "52", name: "SF6 Live-Tank Circuit Breaker" },
+    { type: "CT", suffix: "CT", name: "5-Core Current Transformer (3 Nos)" },
+    { type: "BPI", suffix: "BPI", name: "Bus Post Insulator & Dropper String Set" },
+    { type: "MK", suffix: "MK", name: "Outdoor Bay Marshalling Kiosk" },
+    { type: "CRP", suffix: "CRP/SAS", name: "Numerical Distance Protection (Main-I & II) + BCU Panel", na: ["S1", "S2", "S5"] },
+  ],
+  reactor_bay: [
+    { type: "LA", suffix: "LA", name: "Phase & Neutral Surge Arresters" },
+    { type: "ISO", suffix: "89R", name: "Motorised Reactor Isolator w/ Earth Switch" },
+    { type: "CB", suffix: "52", name: "SF6 Reactor Switching Circuit Breaker w/ CSD" },
+    { type: "CT", suffix: "CT", name: "Current Transformer (3 Nos)" },
+    { type: "REACTOR", suffix: "BR/LR", name: "3-Phase Shunt / Bus Reactor w/ NGR & NIFPES", na: ["S2"] },
+    { type: "BPI", suffix: "NGR/BPI", name: "Neutral Grounding Reactor & Post Insulators" },
+    { type: "MK", suffix: "MK", name: "Reactor Bay Marshalling Kiosk" },
+    { type: "CRP", suffix: "CRP/SAS", name: "Reactor Differential, REF & BCU Protection Panel", na: ["S1", "S2", "S5"] },
+  ],
+  bus_coupler_bay: [
+    { type: "ISO", suffix: "89BC-A/B", name: "Main Bus-I & Bus-II Motorised Isolators" },
+    { type: "CB", suffix: "52BC", name: "Bus Coupler SF6 Circuit Breaker" },
+    { type: "CT", suffix: "CT", name: "Bus Coupler Current Transformer (3 Nos)" },
+    { type: "PT", suffix: "Bus-PT", name: "Busbar Potential Transformer / CVT Set" },
+    { type: "BPI", suffix: "BPI", name: "Bus Coupler Rigid/Strung Bus Post Insulators" },
+    { type: "MK", suffix: "MK", name: "Bus Coupler Marshalling Kiosk" },
+    { type: "CRP", suffix: "CRP/SAS", name: "Busbar Differential Protection & Bus Coupler BCU Panel", na: ["S1", "S2", "S5"] },
+  ],
+  gis_bay: [
+    { type: "CB", suffix: "GIS-52", name: "SF6 Gas Insulated Switchgear (GIS) Breaker Module" },
+    { type: "ISO", suffix: "GIS-89", name: "GIS 3-Position Disconnector & High-Speed Earth Switch" },
+    { type: "CT", suffix: "GIS-CT", name: "GIS Ring-Core Current Transformer Assembly" },
+    { type: "PT", suffix: "GIS-VT", name: "GIS SF6 Inductive Voltage Transformer" },
+    { type: "LA", suffix: "GIS-LA", name: "SF6-to-Air Bushing & Surge Arrester" },
+    { type: "CRP", suffix: "LCC/BCU", name: "Local Control Cubicle (LCC) & IEC 61850 BCU Panel", na: ["S1", "S2", "S5"] },
+  ],
+};
+
+apiRouter.put("/c/:cid/projects/:pid/visual-tracker/design", (req: Request, res: Response) => {
+  const { cid, pid } = req.params;
+  const user = getCurrentUser(req);
+  const project = col(cid, "projects").find((x) => x.id === pid);
+  if (!project) {
+    res.status(404).json({ detail: "Project not found" });
+    return;
+  }
+  const tracker = ensureProjectVisualTracker(cid, project);
+  if (Array.isArray(req.body.sheets)) {
+    tracker.sheets = req.body.sheets;
+  }
+  if (req.body.design_metadata && typeof req.body.design_metadata === "object") {
+    tracker.design_metadata = { ...(tracker.design_metadata || {}), ...req.body.design_metadata };
+  }
+  tracker.updated_at = now();
+
+  // Keep Substation civil_packages and standalone Civil sheet packages aligned when requested
+  if (req.body.sync_substation_civil_to_sheet !== false) {
+    const subSheets = (tracker.sheets || []).filter((s: any) => s.type === "substation" && Array.isArray(s.civil_packages));
+    const civSheet = (tracker.sheets || []).find((s: any) => s.type === "civil");
+    if (subSheets.length > 0 && civSheet && Array.isArray(civSheet.packages)) {
+      for (const sub of subSheets) {
+        for (const sc of sub.civil_packages || []) {
+          const match = civSheet.packages.find((p: any) => p.id === sc.id || (p.code && p.code === sc.code));
+          if (!match) {
+            civSheet.packages.push(JSON.parse(JSON.stringify(sc)));
+          }
+        }
+      }
+    }
+  }
+
+  const summary = computeVisualTrackerSummary(tracker);
+  syncWbsFromVisualSummary(cid, pid, summary);
+  const pipeline_stats = buildVisualPipelineStats(cid, pid, summary, tracker);
+  if (summary.project_overall_pct > 0) {
+    project.physical_pct = summary.project_overall_pct;
+  }
+  addAudit(cid, user, "save_project_pictorial_design", "visual_trackers", tracker.id, {}, {
+    sheet_count: (tracker.sheets || []).length,
+  });
+  persistDb();
+  res.json({
+    ok: true,
+    wbs: col(cid, "wbs").filter((w) => w.project_id === pid),
+    tracker: { ...tracker, sheets: summary.sheets, punch_list: tracker.punch_list, fidic_claims: tracker.fidic_claims },
+    summary,
+    pipeline_stats,
+    project_physical_pct: project.physical_pct,
+  });
+});
+
+apiRouter.post("/c/:cid/projects/:pid/visual-tracker/design/micro", (req: Request, res: Response) => {
+  const { cid, pid } = req.params;
+  const user = getCurrentUser(req);
+  const project = col(cid, "projects").find((x) => x.id === pid);
+  if (!project) {
+    res.status(404).json({ detail: "Project not found" });
+    return;
+  }
+  const tracker = ensureProjectVisualTracker(cid, project);
+  const action = String(req.body.action || "");
+  const sheetId = req.body.sheet_id;
+  const sheet = (tracker.sheets || []).find((s: any) => s.id === sheetId) || (tracker.sheets || [])[0];
+
+  if (!sheet && action !== "add_macro_sheet") {
+    res.status(404).json({ detail: "Target sheet not found" });
+    return;
+  }
+
+  if (action === "update_sheet_meta" && sheet) {
+    if (req.body.title !== undefined) sheet.title = req.body.title;
+    if (req.body.subtitle !== undefined) sheet.subtitle = req.body.subtitle;
+    if (req.body.voltage !== undefined) sheet.voltage = req.body.voltage;
+    if (req.body.short_tab !== undefined) sheet.short_tab = req.body.short_tab;
+    if (req.body.line_length_km !== undefined) sheet.line_length_km = num(req.body.line_length_km, 10);
+    if (req.body.start_gantry !== undefined) sheet.start_gantry = req.body.start_gantry;
+    if (req.body.end_gantry !== undefined) sheet.end_gantry = req.body.end_gantry;
+  } else if (action === "add_bay" && sheet) {
+    if (!Array.isArray(sheet.bays)) sheet.bays = [];
+    const idx = sheet.bays.length + 1;
+    const voltage = req.body.voltage || sheet.voltage || "220kV";
+    const bayCode = req.body.code || `BAY-${idx < 10 ? `0${idx}` : idx} (${voltage})`;
+    const bayName = req.body.name || `${voltage} Switchyard Bay #${idx}`;
+    const tplKey = req.body.bay_template || "feeder_bay";
+    const presetList = SUBSTATION_BAY_TEMPLATES[tplKey] || SUBSTATION_BAY_TEMPLATES.feeder_bay;
+    const customEquipTypes: string[] = Array.isArray(req.body.equipment_types) ? req.body.equipment_types : [];
+    const prefixTag = bayCode.split(" ")[0].replace(/[^A-Z0-9-]/gi, "") || `B${idx}`;
+
+    const eqSource = customEquipTypes.length > 0
+      ? customEquipTypes.map((t) => {
+          const found = presetList.find((p) => p.type === t);
+          return found || { type: t, suffix: t, name: `${voltage} ${t} Equipment Unit` };
+        })
+      : presetList;
+
+    const initialPreset = req.body.initial_progress || "completed_civil"; // "not_started" | "completed_civil" | "mid_erection" | "commissioned"
+    const statuses: Record<string, VisualStatus> =
+      initialPreset === "commissioned"
+        ? { S1: "completed", S2: "completed", S3: "completed", S4: "completed", S5: "completed", S6: "completed", S7: "completed", S8: "completed", S9: "completed", S10: "completed" }
+        : initialPreset === "mid_erection"
+        ? { S1: "completed", S2: "completed", S3: "completed", S4: "in_progress", S6: "completed", S7: "in_progress" }
+        : initialPreset === "completed_civil"
+        ? { S1: "completed", S2: "completed", S3: "in_progress" }
+        : {};
+
+    const equipment = eqSource.map((item) => ({
+      id: `eq_${uid()}`,
+      type: item.type,
+      tag: `${prefixTag}-${item.suffix}`,
+      name: `${voltage} ${item.name}`,
+      qty_label: "1 Set",
+      hold_reason: "",
+      owner: "Substation Erection Team",
+      steps: buildInitializedSteps(SUBSTATION_STEPS, statuses, item.na || []),
+    }));
+
+    sheet.bays.push({
+      id: `bay_${uid()}`,
+      code: bayCode,
+      name: bayName,
+      voltage,
+      bay_template: tplKey,
+      equipment,
+    });
+  } else if (action === "set_bay_count" && sheet) {
+    if (!Array.isArray(sheet.bays)) sheet.bays = [];
+    const targetCount = Math.min(36, Math.max(1, num(req.body.bay_count, sheet.bays.length || 4)));
+    const voltage = req.body.voltage || sheet.voltage || "220kV";
+    const tplKey = req.body.bay_template || "feeder_bay";
+    while (sheet.bays.length < targetCount) {
+      const idx = sheet.bays.length + 1;
+      const presetList = SUBSTATION_BAY_TEMPLATES[tplKey] || SUBSTATION_BAY_TEMPLATES.feeder_bay;
+      const bayCode = `BAY-${idx < 10 ? `0${idx}` : idx} (${voltage})`;
+      const prefixTag = `B${idx}`;
+      sheet.bays.push({
+        id: `bay_${uid()}`,
+        code: bayCode,
+        name: `${voltage} ${tplKey === "ict_bay" ? `Power Transformer / ICT Bay #${idx}` : tplKey === "reactor_bay" ? `Shunt Reactor Bay #${idx}` : `Line Feeder Bay #${idx}`}`,
+        voltage,
+        bay_template: tplKey,
+        equipment: presetList.map((item) => ({
+          id: `eq_${uid()}`,
+          type: item.type,
+          tag: `${prefixTag}-${item.suffix}`,
+          name: `${voltage} ${item.name}`,
+          qty_label: "1 Set",
+          hold_reason: "",
+          owner: "Substation Erection Team",
+          steps: buildInitializedSteps(SUBSTATION_STEPS, { S1: "completed", S2: "completed" }, item.na || []),
+        })),
+      });
+    }
+    if (sheet.bays.length > targetCount && req.body.allow_shrink) {
+      sheet.bays = sheet.bays.slice(0, targetCount);
+    }
+  } else if (action === "update_bay" && sheet) {
+    const bay = (sheet.bays || []).find((b: any) => b.id === req.body.bay_id);
+    if (bay) {
+      if (req.body.code !== undefined) bay.code = req.body.code;
+      if (req.body.name !== undefined) bay.name = req.body.name;
+      if (req.body.voltage !== undefined) bay.voltage = req.body.voltage;
+    }
+  } else if (action === "clone_bay" && sheet) {
+    const bay = (sheet.bays || []).find((b: any) => b.id === req.body.bay_id);
+    if (bay) {
+      const idx = (sheet.bays || []).length + 1;
+      const cloned = JSON.parse(JSON.stringify(bay));
+      cloned.id = `bay_${uid()}`;
+      cloned.code = `${bay.code}-CLONE-${idx}`;
+      cloned.name = `${bay.name} (Copy #${idx})`;
+      cloned.equipment = (cloned.equipment || []).map((eq: any) => ({
+        ...eq,
+        id: `eq_${uid()}`,
+        tag: `B${idx}-${eq.type}`,
+      }));
+      sheet.bays.push(cloned);
+    }
+  } else if (action === "delete_bay" && sheet) {
+    sheet.bays = (sheet.bays || []).filter((b: any) => b.id !== req.body.bay_id);
+  } else if (action === "add_equipment" && sheet) {
+    const bay = (sheet.bays || []).find((b: any) => b.id === req.body.bay_id) || (sheet.bays || [])[0];
+    if (bay) {
+      if (!Array.isArray(bay.equipment)) bay.equipment = [];
+      const eqType = req.body.type || "CB";
+      const eqTag = req.body.tag || `${(bay.code || "BAY").split(" ")[0]}-${eqType}-${bay.equipment.length + 1}`;
+      const eqName = req.body.name || `${bay.voltage || sheet.voltage || "220kV"} ${eqType} Equipment`;
+      const naSteps: string[] = Array.isArray(req.body.na_steps)
+        ? req.body.na_steps
+        : eqType === "CRP"
+        ? ["S1", "S2", "S5"]
+        : eqType === "ICT" || eqType === "REACTOR"
+        ? ["S2"]
+        : [];
+      const initSt: Record<string, VisualStatus> = req.body.statuses || { S1: "completed" };
+      bay.equipment.push({
+        id: `eq_${uid()}`,
+        type: eqType,
+        tag: eqTag,
+        name: eqName,
+        qty_label: req.body.qty_label || "1 Set",
+        hold_reason: "",
+        owner: req.body.owner || "Substation Erection Team",
+        steps: buildInitializedSteps(SUBSTATION_STEPS, initSt, naSteps),
+      });
+    }
+  } else if (action === "update_equipment" && sheet) {
+    for (const bay of sheet.bays || []) {
+      if (req.body.bay_id && bay.id !== req.body.bay_id) continue;
+      const eq = (bay.equipment || []).find((e: any) => e.id === req.body.equipment_id);
+      if (eq) {
+        if (req.body.type !== undefined) eq.type = req.body.type;
+        if (req.body.tag !== undefined) eq.tag = req.body.tag;
+        if (req.body.name !== undefined) eq.name = req.body.name;
+        if (req.body.qty_label !== undefined) eq.qty_label = req.body.qty_label;
+        if (req.body.owner !== undefined) eq.owner = req.body.owner;
+      }
+    }
+  } else if (action === "delete_equipment" && sheet) {
+    for (const bay of sheet.bays || []) {
+      if (req.body.bay_id && bay.id !== req.body.bay_id) continue;
+      bay.equipment = (bay.equipment || []).filter((e: any) => e.id !== req.body.equipment_id);
+    }
+  } else if ((action === "add_substation_civil" || action === "add_civil_package") && sheet) {
+    const isSub = sheet.type === "substation" || action === "add_substation_civil";
+    const targetList = isSub
+      ? (Array.isArray(sheet.civil_packages) ? sheet.civil_packages : (sheet.civil_packages = []))
+      : (Array.isArray(sheet.packages) ? sheet.packages : (sheet.packages = []));
+    const tplList = Array.isArray(sheet.step_templates) && sheet.step_templates.length > 0
+      ? sheet.step_templates
+      : CIVIL_CHEVRON_STEPS;
+    const idx = targetList.length + 1;
+    const archetype = req.body.civil_archetype || "building";
+    const code = req.body.code || `${isSub ? "SS-CW" : "CW"}-${idx < 10 ? `0${idx}` : idx}`;
+    const name = req.body.name || "New Building / Civil Foundation Structure";
+    const category = req.body.category || (archetype === "building" ? "Buildings" : archetype === "transformer_foundation" ? "Transformer Civil" : "Switchyard Civil");
+    const initStatuses: Record<string, VisualStatus> = req.body.statuses || { C1: "completed", C2: "in_progress" };
+    const newPkg = {
+      id: `cw_${uid()}`,
+      code,
+      name,
+      category,
+      civil_archetype: archetype,
+      specs: req.body.specs || "M25/M30 RCC Structure",
+      budget_cr: num(req.body.budget_cr, 1.5),
+      hold_reason: "",
+      owner: req.body.owner || "Civil & Building Execution Team",
+      steps: buildInitializedSteps(tplList, initStatuses),
+    };
+    targetList.push(newPkg);
+
+    // Also mirror substation civil package into the project's standalone civil sheet if present
+    if (isSub && req.body.mirror_to_civil_sheet !== false) {
+      const civSheet = (tracker.sheets || []).find((s: any) => s.type === "civil");
+      if (civSheet && Array.isArray(civSheet.packages)) {
+        civSheet.packages.push(JSON.parse(JSON.stringify(newPkg)));
+      }
+    }
+  } else if ((action === "update_substation_civil" || action === "update_civil_package") && sheet) {
+    const list = sheet.type === "substation" ? sheet.civil_packages || [] : sheet.packages || [];
+    const pkg = list.find((p: any) => p.id === req.body.package_id);
+    if (pkg) {
+      if (req.body.code !== undefined) pkg.code = req.body.code;
+      if (req.body.name !== undefined) pkg.name = req.body.name;
+      if (req.body.category !== undefined) pkg.category = req.body.category;
+      if (req.body.civil_archetype !== undefined) pkg.civil_archetype = req.body.civil_archetype;
+      if (req.body.specs !== undefined) pkg.specs = req.body.specs;
+      if (req.body.budget_cr !== undefined) pkg.budget_cr = num(req.body.budget_cr, pkg.budget_cr);
+      if (req.body.owner !== undefined) pkg.owner = req.body.owner;
+
+      // Mirror metadata to matching package across Substation / Civil sheets
+      for (const other of tracker.sheets || []) {
+        const oList = other.type === "substation" ? other.civil_packages || [] : other.type === "civil" ? other.packages || [] : [];
+        for (const op of oList) {
+          if (op.id === pkg.id) {
+            op.code = pkg.code;
+            op.name = pkg.name;
+            op.category = pkg.category;
+            op.civil_archetype = pkg.civil_archetype;
+            op.specs = pkg.specs;
+            op.budget_cr = pkg.budget_cr;
+            op.owner = pkg.owner;
+          }
+        }
+      }
+    }
+  } else if ((action === "delete_substation_civil" || action === "delete_civil_package") && sheet) {
+    if (sheet.type === "substation" && Array.isArray(sheet.civil_packages)) {
+      sheet.civil_packages = sheet.civil_packages.filter((p: any) => p.id !== req.body.package_id);
+    } else if (Array.isArray(sheet.packages)) {
+      sheet.packages = sheet.packages.filter((p: any) => p.id !== req.body.package_id);
+    }
+  } else if (action === "add_tower" && sheet && sheet.type === "transmission_line") {
+    if (!Array.isArray(sheet.towers)) sheet.towers = [];
+    const nextNo = sheet.towers.length + 1;
+    const tplList = Array.isArray(sheet.step_templates) && sheet.step_templates.length > 0 ? sheet.step_templates : LINE_MILESTONES;
+    const milestones: Record<string, any> = buildInitializedSteps(tplList, req.body.statuses || { excavation: "completed" });
+    sheet.towers.push({
+      id: `T${nextNo}`,
+      seq: nextNo,
+      number: nextNo,
+      code: `${sheet.unit_prefix || "T"}${nextNo}`,
+      ap_code: req.body.ap_code || `${nextNo}`,
+      tower_type: req.body.tower_type || "DA",
+      body_ext: num(req.body.body_ext, 0),
+      foundation_class: req.body.foundation_class || "N",
+      span_ahead_m: num(req.body.span_ahead_m, 260),
+      crossing: req.body.crossing || "",
+      band: req.body.band || "",
+      agency: req.body.agency || "Line Erection Gang",
+      milestones,
+    });
+  } else if (action === "set_tower_count" && sheet && sheet.type === "transmission_line") {
+    if (!Array.isArray(sheet.towers)) sheet.towers = [];
+    const targetCount = Math.min(200, Math.max(2, num(req.body.tower_count, sheet.towers.length || 20)));
+    const tplList = Array.isArray(sheet.step_templates) && sheet.step_templates.length > 0 ? sheet.step_templates : LINE_MILESTONES;
+    while (sheet.towers.length < targetCount) {
+      const nextNo = sheet.towers.length + 1;
+      sheet.towers.push({
+        id: `T${nextNo}`,
+        seq: nextNo,
+        number: nextNo,
+        code: `${sheet.unit_prefix || "T"}${nextNo}`,
+        ap_code: nextNo % 5 === 0 ? `AP${Math.ceil(nextNo / 5)}` : `${nextNo}`,
+        tower_type: nextNo % 5 === 0 ? "DC" : "DA",
+        body_ext: nextNo % 3 === 0 ? 3 : 0,
+        foundation_class: nextNo % 7 === 0 ? "W" : "N",
+        span_ahead_m: 260,
+        crossing: "",
+        band: "",
+        agency: "Line Erection Gang",
+        milestones: buildInitializedSteps(tplList, { excavation: "completed" }),
+      });
+    }
+    if (sheet.towers.length > targetCount && req.body.allow_shrink) {
+      sheet.towers = sheet.towers.slice(0, targetCount);
+    }
+  } else if (action === "update_tower" && sheet && sheet.type === "transmission_line") {
+    const tw = (sheet.towers || []).find((t: any) => t.id === req.body.tower_id);
+    if (tw) {
+      if (req.body.tower_type !== undefined) tw.tower_type = req.body.tower_type;
+      if (req.body.body_ext !== undefined) tw.body_ext = num(req.body.body_ext, 0);
+      if (req.body.foundation_class !== undefined) tw.foundation_class = req.body.foundation_class;
+      if (req.body.span_ahead_m !== undefined) tw.span_ahead_m = num(req.body.span_ahead_m, 260);
+      if (req.body.crossing !== undefined) tw.crossing = req.body.crossing;
+      if (req.body.band !== undefined) tw.band = req.body.band;
+      if (req.body.ap_code !== undefined) tw.ap_code = req.body.ap_code;
+    }
+  } else if (action === "delete_tower" && sheet && sheet.type === "transmission_line") {
+    sheet.towers = (sheet.towers || []).filter((t: any) => t.id !== req.body.tower_id);
+  }
+
+  tracker.updated_at = now();
+  const summary = computeVisualTrackerSummary(tracker);
+  syncWbsFromVisualSummary(cid, pid, summary);
+  const pipeline_stats = buildVisualPipelineStats(cid, pid, summary, tracker);
+  if (summary.project_overall_pct > 0) {
+    project.physical_pct = summary.project_overall_pct;
+  }
+  addAudit(cid, user, `design_micro_${action}`, "visual_trackers", tracker.id, {}, req.body);
+  persistDb();
+  res.json({
+    ok: true,
+    wbs: col(cid, "wbs").filter((w) => w.project_id === pid),
+    tracker: { ...tracker, sheets: summary.sheets, punch_list: tracker.punch_list, fidic_claims: tracker.fidic_claims },
+    summary,
+    pipeline_stats,
+    project_physical_pct: project.physical_pct,
   });
 });
 

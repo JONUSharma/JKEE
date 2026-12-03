@@ -2449,10 +2449,24 @@ export function computeVisualTrackerSummary(tracker: Record<string, any>) {
         });
         return { ...bay, equipment: enrichedEq, computed_pct: bayPct, has_hold: bayHold };
       });
-      const sheetPct = eqCount > 0 ? Math.round((eqSum / eqCount) * 10) / 10 : 0;
+      const rawSubCivil: Array<Record<string, any>> = Array.isArray(sheet.civil_packages) ? sheet.civil_packages : [];
+      let subCivilSum = 0;
+      const enrichedSubCivil = rawSubCivil.map((pkg) => {
+        const res = computeChevronPackageProgress(pkg, CIVIL_CHEVRON_STEPS);
+        subCivilSum += res.pct;
+        return { ...pkg, computed_pct: res.pct, has_hold: res.has_hold, hold_steps: res.hold_steps };
+      });
+      const subCivilPct = rawSubCivil.length > 0 ? Math.round((subCivilSum / rawSubCivil.length) * 10) / 10 : 0;
+      const sheetPct = eqCount > 0 ? Math.round((eqSum / eqCount) * 10) / 10 : subCivilPct;
       substation_pct += sheetPct;
       substation_count++;
-      return { ...sheet, bays: enrichedBays, computed_pct: sheetPct };
+      return {
+        ...sheet,
+        bays: enrichedBays,
+        civil_packages: enrichedSubCivil,
+        substation_civil_pct: subCivilPct,
+        computed_pct: sheetPct,
+      };
     }
 
     if (sheet.type === "civil") {

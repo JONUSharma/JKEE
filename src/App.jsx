@@ -17,6 +17,7 @@ import Rollback from "@/pages/Rollback";
 import Mailbox from "@/pages/Mailbox";
 import Templates from "@/pages/Templates";
 import WorkspaceHub from "@/pages/WorkspaceHub";
+import PictorialDesignStudio from "@/pages/PictorialDesignStudio";
 
 export default function App() {
   return (
@@ -37,6 +38,8 @@ export default function App() {
           <Route element={<Shell />}>
             <Route path="/dashboard" element={<Dashboard />} />
             <Route path="/workspace-hub" element={<WorkspaceHub />} />
+            <Route path="/pictorial-design" element={<PictorialDesignStudio />} />
+            <Route path="/pictorial-design/:pid" element={<PictorialDesignStudio />} />
             <Route path="/tenders" element={<Tenders />} />
             <Route path="/tenders/:id" element={<TenderDetail />} />
             <Route path="/projects" element={<Projects />} />

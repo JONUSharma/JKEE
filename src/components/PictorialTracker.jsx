@@ -1,9 +1,16 @@
 import React, { useState, useEffect, useMemo } from "react";
+import { useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
 import { inr } from "../lib/fmt";
 import { Btn, Badge, inputCls } from "./common";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog";
 import { toast } from "sonner";
+import {
+  CivilPictorialTileSvg,
+  CivilBuildingAnatomyGuideSvg,
+  CIVIL_ARCHETYPE_CATALOG,
+  detectCivilArchetype,
+} from "./CivilPictorialFigures";
 import {
   AlertTriangle,
   ClipboardCheck,
@@ -19,6 +26,8 @@ import {
   ArrowRight,
   GitBranch,
   Zap,
+  Building2,
+  Compass,
 } from "lucide-react";
 
 const Card = ({ children, className = "" }) => (
@@ -422,6 +431,11 @@ function VisualAnatomyExplorer({ onSpotlightLineStep }) {
             </g>
           </svg>
         </div>
+      </div>
+
+      {/* 3. Civil Buildings, Transformer Foundations & Infrastructure Visual Grammar (C1–C6) */}
+      <div className="mt-4">
+        <CivilBuildingAnatomyGuideSvg />
       </div>
     </Card>
   );
@@ -1702,7 +1716,60 @@ export default function PictorialTracker({
     }
   };
 
+  const navigate = useNavigate();
   const [strictAfcGate, setStrictAfcGate] = useState(true);
+  const [civilViewMode, setCivilViewMode] = useState("pictorial_and_chevron"); // "pictorial" | "pictorial_and_chevron" | "chevron"
+  const [civilSpotlightStep, setCivilSpotlightStep] = useState("all");
+  const [civilArchetypeFilter, setCivilArchetypeFilter] = useState("all");
+  const [showSubstationCivilSection, setShowSubstationCivilSection] = useState(true);
+  const [quickCivilForm, setQuickCivilForm] = useState({
+    open: false,
+    forSubstation: false,
+    civil_archetype: "building",
+    code: "",
+    name: "",
+    specs: "1,250 Sqm · M30 RCC Framed Structure",
+    budget_cr: 2.5,
+  });
+
+  const handleQuickAddCivilStructure = async () => {
+    if (!quickCivilForm.name.trim()) {
+      toast.error("Enter a building or civil structure name");
+      return;
+    }
+    setSavingElement(true);
+    try {
+      const targetSheet = quickCivilForm.forSubstation
+        ? activeSheet
+        : activeSheet?.type === "civil"
+        ? activeSheet
+        : sheets.find((s) => s.type === "civil") || activeSheet;
+      const res = await api.post(`/c/${cid}/projects/${pid}/visual-tracker/design/micro`, {
+        action: quickCivilForm.forSubstation ? "add_substation_civil" : "add_civil_package",
+        sheet_id: targetSheet?.id,
+        civil_archetype: quickCivilForm.civil_archetype,
+        code: quickCivilForm.code || undefined,
+        name: quickCivilForm.name,
+        specs: quickCivilForm.specs,
+        budget_cr: Number(quickCivilForm.budget_cr) || 1.5,
+      });
+      setData((prev) => ({
+        ...prev,
+        tracker: res.data.tracker,
+        summary: res.data.summary,
+        wbs: res.data.wbs || prev?.wbs,
+        pipeline_stats: res.data.pipeline_stats || prev?.pipeline_stats,
+      }));
+      setQuickCivilForm((f) => ({ ...f, open: false, code: "", name: "" }));
+      if (onProjectUpdated) onProjectUpdated();
+      toast.success(`Added pictorial civil structure: ${quickCivilForm.name}`);
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Failed to add civil structure");
+    } finally {
+      setSavingElement(false);
+    }
+  };
+
   const [newPunchForm, setNewPunchForm] = useState({
     category: "Cat-A",
     unit_ref: "T11 / Bay-3",
@@ -3178,7 +3245,7 @@ ${placemarks}
       )}
 
       {/* ====================================================================
-          VIEW 3: SUBSTATION / TSS / SSP BAY-WISE EQUIPMENT VISUAL TRACKER
+          VIEW 3: SUBSTATION / TSS / SSP BAY-WISE EQUIPMENT & CIVIL TRACKER
           ==================================================================== */}
       {activeSheet && activeSheet.type === "substation" && (
         <div className="space-y-4" data-testid="visual-substation-view">
@@ -3192,6 +3259,15 @@ ${placemarks}
                 <p className="text-xs text-slate-500">{activeSheet.subtitle}</p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => navigate(`/pictorial-design/${pid}`)}
+                  data-testid="open-pictorial-design-studio-substation-btn"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50/90 hover:bg-indigo-100 px-3 py-1.5 text-xs font-bold text-indigo-950 transition-colors"
+                >
+                  <Compass className="w-3.5 h-3.5 text-indigo-700" />
+                  <span>Design Bays, Equipments & Civil (A–Z Studio)</span>
+                </button>
                 <Select
                   value={substationBayFilter}
                   onChange={(e) => setSubstationBayFilter(e.target.value)}
@@ -3296,16 +3372,93 @@ ${placemarks}
                 ))}
             </div>
           </Card>
+
+          {/* Substation Associated Civil & Building Works (Pictorial Elevations C1–C6) */}
+          {(() => {
+            const subCivilList =
+              Array.isArray(activeSheet.civil_packages) && activeSheet.civil_packages.length > 0
+                ? activeSheet.civil_packages
+                : (sheets.find((s) => s.type === "civil")?.packages || []);
+            const targetCivilSheet =
+              Array.isArray(activeSheet.civil_packages) && activeSheet.civil_packages.length > 0
+                ? activeSheet
+                : sheets.find((s) => s.type === "civil") || activeSheet;
+
+            return (
+              <Card className="p-4 space-y-3.5" data-testid="substation-civil-pictorial-section">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Building2 className="w-4 h-4 text-blue-700" />
+                      <h3 className="text-sm font-bold text-slate-900">
+                        Substation Associated Buildings, Foundations & Civil Works — Pictorial Representation (C1–C6)
+                      </h3>
+                      <Badge tone="blue">{subCivilList.length} Civil Structures</Badge>
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      Control Room & GIS Buildings, Power Transformer / Reactor Rafts & Fire Walls, Switchyard Equipment Plinths, Cable Trenches, Boundary Wall & Earth Grid
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setQuickCivilForm({
+                          open: true,
+                          forSubstation: true,
+                          civil_archetype: "building",
+                          code: `SS-CW-0${subCivilList.length + 1}`,
+                          name: "",
+                          specs: "1,250 Sqm · M30 RCC Framed Building",
+                          budget_cr: 2.5,
+                        })
+                      }
+                      data-testid="add-substation-civil-work-btn"
+                      className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-blue-50 hover:bg-blue-100 px-2.5 py-1.5 text-xs font-bold text-blue-900 transition-colors"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>+ Add Substation Building / Civil Work</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowSubstationCivilSection((v) => !v)}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      {showSubstationCivilSection ? "Hide Drawings" : "Show Drawings"}
+                    </button>
+                  </div>
+                </div>
+
+                {showSubstationCivilSection && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+                    {subCivilList.map((pkg) => (
+                      <CivilPictorialTileSvg
+                        key={pkg.id}
+                        pkg={pkg}
+                        stepTemplates={templates.CIVIL_CHEVRON_STEPS || []}
+                        blankMode={blankMode}
+                        isSelected={inspecting?.item?.id === pkg.id}
+                        spotlightStep={civilSpotlightStep}
+                        onSelectStep={(p, stepKey) =>
+                          handleChartElementInteraction(targetCivilSheet, p, stepKey)
+                        }
+                      />
+                    ))}
+                  </div>
+                )}
+              </Card>
+            );
+          })()}
         </div>
       )}
 
       {/* ====================================================================
-          VIEW 4: CIVIL, FOUNDATIONS, TRACK LAYING, S&T & O&M 6-STEP CHEVRONS
+          VIEW 4: CIVIL BUILDINGS, FOUNDATIONS & INFRASTRUCTURE PICTORIAL + O&M
           ==================================================================== */}
       {activeSheet && (activeSheet.type === "civil" || activeSheet.type === "om") && (
         <div className="space-y-4" data-testid={`visual-${activeSheet.type}-view`}>
-          <Card className="p-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <Card className="p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <div className="flex items-center gap-2">
                   <h3 className="text-base font-bold text-slate-900">{activeSheet.title}</h3>
@@ -3313,86 +3466,344 @@ ${placemarks}
                 </div>
                 <p className="text-xs text-slate-500">{activeSheet.subtitle}</p>
               </div>
-              <div className="text-xs text-slate-600">
-                Click any chevron step to inspect & update its detailed sub-tasks and QA hold points
-              </div>
+
+              {activeSheet.type === "civil" ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setQuickCivilForm({
+                        open: true,
+                        forSubstation: false,
+                        civil_archetype: "building",
+                        code: `CW-0${(activeSheet.packages || []).length + 1}`,
+                        name: "",
+                        specs: "1,500 Sqm · M30 RCC Structure",
+                        budget_cr: 3.2,
+                      })
+                    }
+                    data-testid="add-civil-building-structure-btn"
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1.5 text-xs font-bold text-emerald-950 transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>+ Add Building / Civil Structure</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/pictorial-design/${pid}`)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 px-2.5 py-1.5 text-xs font-bold text-indigo-950 transition-colors"
+                  >
+                    <Compass className="w-3.5 h-3.5 text-indigo-700" />
+                    <span>A–Z Design Studio</span>
+                  </button>
+                  <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setCivilViewMode("pictorial")}
+                      data-testid="civil-view-mode-pictorial"
+                      className={`rounded-md px-2.5 py-1 font-semibold transition-colors ${
+                        civilViewMode === "pictorial"
+                          ? "bg-white text-slate-900 shadow-2xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      Pictorial Drawings (C1–C6)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCivilViewMode("pictorial_and_chevron")}
+                      data-testid="civil-view-mode-both"
+                      className={`rounded-md px-2.5 py-1 font-semibold transition-colors ${
+                        civilViewMode === "pictorial_and_chevron"
+                          ? "bg-white text-slate-900 shadow-2xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      Pictorial + Chevrons
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCivilViewMode("chevron")}
+                      data-testid="civil-view-mode-chevron"
+                      className={`rounded-md px-2.5 py-1 font-semibold transition-colors ${
+                        civilViewMode === "chevron"
+                          ? "bg-white text-slate-900 shadow-2xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      Chevron Matrix Only
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-xs text-slate-600">
+                  Click any chevron step to inspect & update its detailed sub-tasks and QA hold points
+                </div>
+              )}
             </div>
 
-            <div className="space-y-2.5">
-              {(activeSheet.packages || []).map((pkg) => {
-                const stepList =
-                  (Array.isArray(activeSheet.step_templates) &&
-                    activeSheet.step_templates.length > 0 &&
-                    activeSheet.step_templates) ||
-                  (activeSheet.type === "civil"
-                    ? templates.CIVIL_CHEVRON_STEPS || []
-                    : templates.OM_TRACKER_STEPS || []);
+            {/* Civil Pictorial Filter & Milestone Spotlight Bar */}
+            {activeSheet.type === "civil" && (
+              <div className="rounded-xl border border-slate-200/90 bg-slate-50/80 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-bold text-slate-700 text-[11px] mr-1">Structure Type:</span>
+                  {[
+                    { key: "all", label: `All Civil (${(activeSheet.packages || []).length})` },
+                    { key: "building", label: "Buildings (Control Room / GIS / Colony)" },
+                    { key: "foundations", label: "ICT & Switchyard Foundations" },
+                    { key: "trenches_roads", label: "Cable Trenches & Roads" },
+                    { key: "utilities", label: "Boundary Wall, Earthing & Fire Water" },
+                  ].map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setCivilArchetypeFilter(tab.key)}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                        civilArchetypeFilter === tab.key
+                          ? "bg-slate-900 text-white"
+                          : "bg-white border border-slate-200 text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
 
-                return (
-                  <div
-                    key={pkg.id}
-                    data-testid={`visual-pkg-${pkg.id}`}
-                    className={`rounded-xl border p-3 transition-all ${
-                      inspecting?.item?.id === pkg.id
-                        ? "border-blue-600 bg-blue-50/40"
-                        : pkg.has_hold
-                        ? "border-rose-300 bg-rose-50/40"
-                        : "border-slate-200/90 bg-white hover:border-slate-300"
-                    }`}
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="font-bold text-slate-700 text-[11px] mr-1">Milestone Spotlight:</span>
+                  {[
+                    { key: "all", label: "All C1–C6" },
+                    { key: "C1", label: "C1 Excav/PCC (10%)" },
+                    { key: "C2", label: "C2 Footing/Plinth (25%)" },
+                    { key: "C3", label: "C3 Superstructure (30%)" },
+                    { key: "C4", label: "C4 Finish & MEP (20%)" },
+                    { key: "C5", label: "C5 QA/Snag (10%)" },
+                    { key: "C6", label: "C6 Handover ★ (5%)" },
+                  ].map((m) => (
+                    <button
+                      key={m.key}
+                      type="button"
+                      onClick={() => setCivilSpotlightStep(m.key)}
+                      className={`rounded-md px-2 py-0.5 text-[10.5px] font-bold transition-colors ${
+                        civilSpotlightStep === m.key
+                          ? "bg-blue-700 text-white"
+                          : "bg-white border border-slate-200 text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Quick Add Building / Civil Structure Inline Panel */}
+            {quickCivilForm.open && (
+              <div className="rounded-xl border border-emerald-300 bg-emerald-50/70 p-3.5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="text-xs font-extrabold text-emerald-950">
+                    Add Pictorial Building or Civil Structure ({quickCivilForm.forSubstation ? "Substation Civil Complex" : "Project Civil Works"})
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setQuickCivilForm((f) => ({ ...f, open: false }))}
+                    className="text-xs font-bold text-slate-500 hover:text-slate-800"
                   >
-                    <div className="grid grid-cols-1 lg:grid-cols-12 items-center gap-3">
-                      <div
-                        className="lg:col-span-4 cursor-pointer"
-                        onClick={() =>
-                          handleChartElementInteraction(
-                            activeSheet,
-                            pkg,
-                            stepList[0]?.key || "C1"
-                          )
-                        }
-                      >
-                        <div className="flex items-center gap-2">
-                          <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-extrabold text-slate-800">
-                            {pkg.code}
-                          </span>
-                          <span className="text-[11px] font-semibold text-slate-500">
-                            {pkg.category}
-                          </span>
-                          {pkg.budget_cr > 0 && (
-                            <span className="text-[11px] font-bold text-emerald-700 tabular-nums">
-                              ₹ {pkg.budget_cr} Cr
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-xs font-bold text-slate-900 mt-1">{pkg.name}</div>
-                        {pkg.dpr_ref && (
-                          <div className="text-[10.5px] text-slate-500 mt-0.5">
-                            Last DPR: <b>{pkg.dpr_ref}</b>
-                          </div>
-                        )}
-                      </div>
+                    Cancel ✕
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                  <Field label="Pictorial Archetype (Drawing Type)">
+                    <Select
+                      value={quickCivilForm.civil_archetype}
+                      onChange={(e) => {
+                        const arch = CIVIL_ARCHETYPE_CATALOG.find((a) => a.key === e.target.value);
+                        setQuickCivilForm((f) => ({
+                          ...f,
+                          civil_archetype: e.target.value,
+                          specs: arch?.default_specs || f.specs,
+                        }));
+                      }}
+                    >
+                      {CIVIL_ARCHETYPE_CATALOG.map((a) => (
+                        <option key={a.key} value={a.key}>
+                          {a.short} — {a.label}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                  <Field label="Package / Building Code">
+                    <Input
+                      value={quickCivilForm.code}
+                      onChange={(e) => setQuickCivilForm((f) => ({ ...f, code: e.target.value }))}
+                      placeholder="e.g. CW-15 or BLD-02"
+                    />
+                  </Field>
+                  <Field label="Building / Structure Name">
+                    <Input
+                      value={quickCivilForm.name}
+                      onChange={(e) => setQuickCivilForm((f) => ({ ...f, name: e.target.value }))}
+                      placeholder="e.g. 400kV GIS Building Hall (2,100 Sqm)"
+                    />
+                  </Field>
+                  <Field label="Structural Specs / Dimensions">
+                    <Input
+                      value={quickCivilForm.specs}
+                      onChange={(e) => setQuickCivilForm((f) => ({ ...f, specs: e.target.value }))}
+                      placeholder="e.g. G+1 RCC Framed + EOT Crane"
+                    />
+                  </Field>
+                  <Field label="Budget (₹ Cr)">
+                    <div className="flex items-center gap-2">
+                      <Input
+                        type="number"
+                        step="0.1"
+                        value={quickCivilForm.budget_cr}
+                        onChange={(e) => setQuickCivilForm((f) => ({ ...f, budget_cr: e.target.value }))}
+                      />
+                      <Btn onClick={handleQuickAddCivilStructure} disabled={savingElement}>
+                        Add
+                      </Btn>
+                    </div>
+                  </Field>
+                </div>
+              </div>
+            )}
 
-                      <div className="lg:col-span-7 overflow-x-auto">
-                        <ChevronRowSvg
+            {/* PICTORIAL BUILDING & CIVIL ELEVATIONS GRID (C1–C6) */}
+            {activeSheet.type === "civil" &&
+              (civilViewMode === "pictorial" || civilViewMode === "pictorial_and_chevron") && (
+                <div
+                  className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5"
+                  data-testid="civil-pictorial-drawings-grid"
+                >
+                  {(activeSheet.packages || [])
+                    .filter((pkg) => {
+                      if (civilArchetypeFilter === "all") return true;
+                      const arch = detectCivilArchetype(pkg);
+                      if (civilArchetypeFilter === "building") return arch === "building";
+                      if (civilArchetypeFilter === "foundations")
+                        return arch === "transformer_foundation" || arch === "equipment_foundation";
+                      if (civilArchetypeFilter === "trenches_roads")
+                        return arch === "cable_trench" || arch === "road_drainage";
+                      if (civilArchetypeFilter === "utilities")
+                        return (
+                          arch === "boundary_wall" ||
+                          arch === "earthing_grid" ||
+                          arch === "fire_water" ||
+                          arch === "solar_aux"
+                        );
+                      return true;
+                    })
+                    .map((pkg) => {
+                      const stepList =
+                        (Array.isArray(activeSheet.step_templates) &&
+                          activeSheet.step_templates.length > 0 &&
+                          activeSheet.step_templates) ||
+                        templates.CIVIL_CHEVRON_STEPS ||
+                        [];
+                      return (
+                        <CivilPictorialTileSvg
+                          key={pkg.id}
                           pkg={pkg}
                           stepTemplates={stepList}
                           blankMode={blankMode}
+                          isSelected={inspecting?.item?.id === pkg.id}
+                          spotlightStep={civilSpotlightStep}
                           onSelectStep={(p, stepKey) =>
                             handleChartElementInteraction(activeSheet, p, stepKey)
                           }
                         />
-                      </div>
+                      );
+                    })}
+                </div>
+              )}
 
-                      <div className="lg:col-span-1 text-right">
-                        <span className="text-base font-extrabold text-slate-900 tabular-nums">
-                          {pkg.computed_pct}%
-                        </span>
+            {/* 6-STEP CHEVRON MATRIX (Shown for O&M or when Civil view includes chevrons) */}
+            {(activeSheet.type === "om" ||
+              civilViewMode === "chevron" ||
+              civilViewMode === "pictorial_and_chevron") && (
+              <div className="space-y-2.5 pt-2">
+                {activeSheet.type === "civil" && civilViewMode === "pictorial_and_chevron" && (
+                  <div className="text-xs font-bold text-slate-700 pt-2 border-t border-slate-200">
+                    6-Step Civil Lifecycle Chevron Schedule (C1 Excavation → C6 Handover)
+                  </div>
+                )}
+                {(activeSheet.packages || []).map((pkg) => {
+                  const stepList =
+                    (Array.isArray(activeSheet.step_templates) &&
+                      activeSheet.step_templates.length > 0 &&
+                      activeSheet.step_templates) ||
+                    (activeSheet.type === "civil"
+                      ? templates.CIVIL_CHEVRON_STEPS || []
+                      : templates.OM_TRACKER_STEPS || []);
+
+                  return (
+                    <div
+                      key={pkg.id}
+                      data-testid={`visual-pkg-${pkg.id}`}
+                      className={`rounded-xl border p-3 transition-all ${
+                        inspecting?.item?.id === pkg.id
+                          ? "border-blue-600 bg-blue-50/40"
+                          : pkg.has_hold
+                          ? "border-rose-300 bg-rose-50/40"
+                          : "border-slate-200/90 bg-white hover:border-slate-300"
+                      }`}
+                    >
+                      <div className="grid grid-cols-1 lg:grid-cols-12 items-center gap-3">
+                        <div
+                          className="lg:col-span-4 cursor-pointer"
+                          onClick={() =>
+                            handleChartElementInteraction(
+                              activeSheet,
+                              pkg,
+                              stepList[0]?.key || "C1"
+                            )
+                          }
+                        >
+                          <div className="flex items-center gap-2">
+                            <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-extrabold text-slate-800">
+                              {pkg.code}
+                            </span>
+                            <span className="text-[11px] font-semibold text-slate-500">
+                              {pkg.category}
+                            </span>
+                            {pkg.budget_cr > 0 && (
+                              <span className="text-[11px] font-bold text-emerald-700 tabular-nums">
+                                ₹ {pkg.budget_cr} Cr
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs font-bold text-slate-900 mt-1">{pkg.name}</div>
+                          {pkg.dpr_ref && (
+                            <div className="text-[10.5px] text-slate-500 mt-0.5">
+                              Last DPR: <b>{pkg.dpr_ref}</b>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="lg:col-span-7 overflow-x-auto">
+                          <ChevronRowSvg
+                            pkg={pkg}
+                            stepTemplates={stepList}
+                            blankMode={blankMode}
+                            onSelectStep={(p, stepKey) =>
+                              handleChartElementInteraction(activeSheet, p, stepKey)
+                            }
+                          />
+                        </div>
+
+                        <div className="lg:col-span-1 text-right">
+                          <span className="text-base font-extrabold text-slate-900 tabular-nums">
+                            {pkg.computed_pct}%
+                          </span>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
           </Card>
         </div>
       )}

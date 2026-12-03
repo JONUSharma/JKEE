@@ -132,6 +132,12 @@ export default function Shell() {
           <SectionLabel>Overview & Hub</SectionLabel>
           <Item to="/dashboard" icon="Gauge" label="Project KPI Dashboard" testid="nav-dashboard" />
           <Item
+            to="/pictorial-design"
+            icon="Compass"
+            label="Pictorial Design Studio (A–Z)"
+            testid="nav-pictorial-design"
+          />
+          <Item
             to="/workspace-hub"
             icon="MailCheck"
             label="Gmail & Workspace Hub"

@@ -116,6 +116,16 @@ export function Projects() {
               ))}
             </select>
             <Btn
+              variant="accent"
+              onClick={() =>
+                nav(`/pictorial-design/${selectedProjId || dashData.projects[0].id}`)
+              }
+              data-testid="projects-launch-design-studio-btn"
+            >
+              <I.Compass className="w-3.5 h-3.5 mr-1" />
+              A–Z Pictorial Design Studio (Macro & Micro) →
+            </Btn>
+            <Btn
               onClick={() =>
                 nav(`/projects/${selectedProjId || dashData.projects[0].id}?compose=1`)
               }
